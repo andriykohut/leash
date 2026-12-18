@@ -144,21 +144,25 @@ would get the signal. `leash` never signals pid 0, pid 1 or itself.
   exits or it detaches, `leash` takes it for part of the run and kills it.
 - A `leash` inside another `leash` cleans up its own run. The two platforms
   differ when the inner one does not finish its job:
-  - macOS: if the inner `leash` is killed with `kill -9`, the outer one does
-    not see what it left, because the attribution died with the inner
-    `leash`. A process the inner run spared with `--keep` is also spared by the
-    outer one.
-  - Linux: the outer `leash` adopts what a `kill -9`ed inner one left and kills
-    it. It also kills a process the inner run spared with `--keep`, unless the
+  - macOS: an inner `leash` that is still running when the outer command ends
+    is not seen by the outer one, nor is anything it started, because `leash`
+    makes itself responsible for itself (see the last item). If the inner
+    `leash` is killed with `kill -9`, the outer one does not see what it left
+    either, because the attribution died with the inner `leash`. A process
+    the inner run spared with `--keep` is also spared by the outer one.
+  - Linux: the outer `leash` kills an inner one that is still running, with
+    what it started, and adopts and kills what a `kill -9`ed inner one left.
+    It also kills a process the inner run spared with `--keep`, unless the
     outer run has a matching `--keep`.
 - macOS only: a leftover that runs as root or another user, for example one
   started through `sudo`, cannot be attributed. It is neither killed nor
   mentioned in the summary. On Linux `leash` finds it and reports it as "could
   not kill".
 - macOS only: a process that makes itself responsible for itself is invisible
-  to `leash`. Chromium's GPU process does this. It is cleaned up only because
-  it exits when its browser is killed. Any such process that outlives its
-  parent is not found.
+  to `leash`, and so is everything it starts. `leash` itself does this, which
+  is why an outer `leash` does not see an inner one. Chromium's GPU process
+  does it too; it is cleaned up only because it exits when its browser is
+  killed. Any such process that outlives its parent is not found.
 
 ## Troubleshooting
 
