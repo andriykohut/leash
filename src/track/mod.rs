@@ -4,6 +4,10 @@
 //! [`System`] backend. Where that is impossible, [`NoTracking`] lets `leash`
 //! still run the command and clean up nothing.
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+mod macos;
+
 use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
 
 #[allow(dead_code)]
