@@ -156,3 +156,34 @@ fn sigalrm_ignored_at_start_stays_ignored_for_the_command() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "survived\n");
 }
+
+#[test]
+fn pending_alarm_reaches_a_command_that_ignores_sigalrm() {
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new(LEASH);
+    c.args(["/bin/sleep", "2"]);
+    // SAFETY: signal and alarm are async-signal-safe, so they may run between fork and exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::signal(libc::SIGALRM, libc::SIG_IGN);
+            libc::alarm(1);
+            Ok(())
+        })
+    };
+    assert_eq!(c.status().unwrap().code(), Some(0));
+}
+
+#[test]
+fn pending_alarm_kills_the_command_as_it_would_bare() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let mut c = Command::new(LEASH);
+    c.args(["/bin/sleep", "2"]);
+    // SAFETY: alarm is async-signal-safe, so it may run between fork and exec.
+    unsafe {
+        c.pre_exec(|| {
+            libc::alarm(1);
+            Ok(())
+        })
+    };
+    assert_eq!(c.status().unwrap().signal(), Some(libc::SIGALRM));
+}

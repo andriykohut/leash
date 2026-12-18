@@ -48,7 +48,7 @@ const MAX_ALARM_SECONDS: u64 = 100_000_000;
 
 /// Set by the first SIGTERM or SIGHUP passed to the command. Only that one
 /// starts the grace timer, so a supervisor that repeats the signal cannot
-/// postpone the SIGKILL.
+/// postpone the SIGKILL. Until it is set, no SIGALRM comes from `leash`'s timer.
 static GRACE_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// SIGCHLD was ignored when `leash` started. `leash` sets it to the default,
@@ -220,11 +220,20 @@ extern "C" fn on_stop(signal: c_int) {
     }
 }
 
-extern "C" fn on_alarm(_: c_int) {
+/// Ends the grace period with SIGKILL. A SIGALRM that arrives before the grace
+/// timer started is not `leash`'s: an alarm still pending from before `leash`
+/// was exec'd, or one sent from outside. It is passed on, so the command sees
+/// what it would see without `leash`.
+extern "C" fn on_alarm(signal: c_int) {
     let pid = COMMAND.load(SeqCst);
     if pid > 0 {
+        let send = if GRACE_STARTED.load(SeqCst) {
+            SIGKILL
+        } else {
+            signal
+        };
         // SAFETY: kill is async-signal-safe; `pid` is the command, never 0 or a group.
-        unsafe { libc::kill(pid, SIGKILL) };
+        unsafe { libc::kill(pid, send) };
     }
 }
 
