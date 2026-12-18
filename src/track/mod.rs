@@ -2,14 +2,21 @@
 //!
 //! Each platform attributes processes to a run its own way and gets its own
 //! [`System`] backend. Where that is impossible, [`NoTracking`] lets `leash`
-//! still run the command and clean up nothing.
+//! still run the command and clean up nothing. The backends differ in how
+//! they read a process's start time, but signal through one guard,
+//! [`send_checked`].
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", test))]
+mod procfs;
+
+use std::io;
 
 use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const NO_TRACKING_WARNING: &str =
     "leash: warning: cannot track processes on this system; nothing will be cleaned up";
 
@@ -33,16 +40,48 @@ impl System for NoTracking {
 /// Prepares tracking for this platform and returns the backend.
 ///
 /// On macOS this may replace the process image, in which case it does not
-/// return, so it must run before anything that a fresh image would lose. When
-/// tracking is impossible there, it prints [`NO_TRACKING_WARNING`] to stderr
-/// and returns [`NoTracking`].
+/// return, so it must run before anything that a fresh image would lose. On
+/// Linux it makes `leash` a child subreaper. When tracking is impossible, it
+/// prints [`NO_TRACKING_WARNING`] to stderr and returns [`NoTracking`].
 pub fn setup() -> Box<dyn System> {
     #[cfg(target_os = "macos")]
     {
         macos::setup()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        Box::new(NoTracking)
+        linux::setup()
+    }
+}
+
+/// Sends `signal` to `id` only if the process still has the start token in
+/// `id`. `me` is `leash`'s own pid. `start_of` reads a pid's current start
+/// token, or `None` when the process is missing or a zombie.
+///
+/// Returns `Denied` without signalling for pid 0, pid 1, `me`, and any
+/// negative pid, which `kill` would read as a process group. Returns `Gone`
+/// when the process is missing, a zombie, or has a different start token, or
+/// when `kill` reports `ESRCH`. Any other `kill` failure, such as `EPERM`, is
+/// `Denied`.
+fn send_checked(
+    me: i32,
+    id: ProcId,
+    signal: i32,
+    start_of: impl FnOnce(i32) -> Option<u64>,
+) -> SignalOutcome {
+    if id.pid <= 1 || id.pid == me {
+        return SignalOutcome::Denied;
+    }
+    if start_of(id.pid) != Some(id.start) {
+        return SignalOutcome::Gone;
+    }
+    // SAFETY: `kill` takes no pointers; `id.pid` is above 1, so it cannot
+    // address a process group or every process.
+    if unsafe { libc::kill(id.pid, signal) } == 0 {
+        return SignalOutcome::Sent;
+    }
+    match io::Error::last_os_error().raw_os_error() {
+        Some(libc::ESRCH) => SignalOutcome::Gone,
+        _ => SignalOutcome::Denied,
     }
 }

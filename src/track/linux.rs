@@ -1,0 +1,125 @@
+//! Finding a run's processes on Linux through the parent chain, and signalling
+//! them safely.
+//!
+//! `leash` makes itself a child subreaper, so a process whose parent dies is
+//! re-parented to `leash` instead of to init, also after a double fork and a
+//! new session. Everything the command starts therefore stays in the process
+//! tree under `leash`, and the run's leftovers are the descendants of `leash`
+//! read from `/proc`. The orphans it adopts become its children, so `leash`
+//! reaps those that have ended before it reads the tree; otherwise they would
+//! stay zombies.
+//!
+//! A process is identified across pid reuse by its pid and the `starttime`
+//! field of `/proc/<pid>/stat`.
+
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::process;
+use std::ptr;
+
+use super::procfs::{self, Stat};
+use super::{NO_TRACKING_WARNING, NoTracking, send_checked};
+use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
+
+/// Makes `leash` a child subreaper and returns the backend that finds its
+/// descendants.
+///
+/// Prints [`NO_TRACKING_WARNING`] to stderr and returns [`NoTracking`] when
+/// `LEASH_TRACKING` is `off` or the kernel refuses.
+pub fn setup() -> Box<dyn System> {
+    let off = env::var_os("LEASH_TRACKING").is_some_and(|value| value == "off");
+    if off || !become_subreaper() {
+        // A closed or broken stderr must not keep the command from running.
+        let _ = writeln!(io::stderr(), "{NO_TRACKING_WARNING}");
+        return Box::new(NoTracking);
+    }
+    Box::new(Subreaper {
+        me: process::id() as i32,
+    })
+}
+
+fn become_subreaper() -> bool {
+    let on: libc::c_ulong = 1;
+    // SAFETY: this prctl option reads its one argument as a flag and takes no pointers.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on) == 0 }
+}
+
+/// The run's processes are the descendants of `leash`.
+struct Subreaper {
+    /// `leash`'s own pid.
+    me: i32,
+}
+
+impl System for Subreaper {
+    fn leftovers(&self) -> Vec<ProcInfo> {
+        reap_ended_children();
+        let stats: Vec<Stat> = all_pids().filter_map(stat).collect();
+        let parents: Vec<(i32, i32)> = stats.iter().map(|s| (s.pid, s.ppid)).collect();
+        let ours = procfs::descendants(self.me, &parents);
+        stats
+            .into_iter()
+            .filter(|s| s.state != 'Z' && ours.contains(&s.pid))
+            .map(describe)
+            .collect()
+    }
+
+    fn signal(&self, id: ProcId, signal: i32) -> SignalOutcome {
+        send_checked(self.me, id, signal, start_of)
+    }
+
+    fn is_alive(&self, id: ProcId) -> bool {
+        reap_ended_children();
+        start_of(id.pid) == Some(id.start)
+    }
+}
+
+/// Collects the exit status of every child of `leash` that has ended, without
+/// waiting for any that is still running.
+fn reap_ended_children() {
+    // SAFETY: a null status pointer tells waitpid not to store the status.
+    while unsafe { libc::waitpid(-1, ptr::null_mut(), libc::WNOHANG) } > 0 {}
+}
+
+/// Every pid listed under `/proc`; none if `/proc` cannot be read.
+fn all_pids() -> impl Iterator<Item = i32> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+}
+
+/// The process's `/proc/<pid>/stat`; `None` if the process is gone.
+fn stat(pid: i32) -> Option<Stat> {
+    let raw = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    // The kernel cuts the name to 15 bytes, which can split a UTF-8 character.
+    procfs::parse_stat(&String::from_utf8_lossy(&raw))
+}
+
+/// The start token of `pid`; `None` if the process is missing or a zombie.
+fn start_of(pid: i32) -> Option<u64> {
+    stat(pid).filter(|s| s.state != 'Z').map(|s| s.starttime)
+}
+
+/// The description of the process in `stat`. Its command line is the process
+/// name when `/proc/<pid>/cmdline` is empty or cannot be read, as when the
+/// process has just exited.
+fn describe(stat: Stat) -> ProcInfo {
+    let text = fs::read(format!("/proc/{}/cmdline", stat.pid))
+        .map(|raw| procfs::cmdline_text(&raw))
+        .unwrap_or_default();
+    let cmdline = if text.is_empty() {
+        stat.comm.clone()
+    } else {
+        text
+    };
+    ProcInfo {
+        id: ProcId {
+            pid: stat.pid,
+            start: stat.starttime,
+        },
+        ppid: stat.ppid,
+        name: stat.comm,
+        cmdline,
+    }
+}

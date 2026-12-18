@@ -14,8 +14,8 @@
 //! The kernel recycles pids, so every signal is preceded by a fresh read of the
 //! target's start time; a process is the same one only if pid and start time
 //! both match. [`send`] is the single path by which `leash` signals anything on
-//! macOS, and it is built from the primitives here: listing pids, describing
-//! one process, and the guarded `kill`.
+//! macOS: the shared guard [`super::send_checked`], given the start time read
+//! here.
 
 use std::env;
 use std::ffi::{CStr, CString, OsStr};
@@ -28,7 +28,7 @@ use std::ptr::{null, null_mut};
 
 use libc::{c_char, c_int, c_short, c_void, posix_spawnattr_t};
 
-use super::{NO_TRACKING_WARNING, NoTracking};
+use super::{NO_TRACKING_WARNING, NoTracking, send_checked};
 use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
 
 /// The two undocumented libSystem calls behind responsible-process tracking.
@@ -270,35 +270,20 @@ pub(crate) fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     (argv.len() == argc).then_some(argv)
 }
 
-/// Sends `signal` to `id` only if the process still has the start token in
-/// `id`. `me` is `leash`'s own pid.
-///
-/// Returns `Denied` without signalling for pid 0, pid 1, `me`, and any
-/// negative pid, which `kill` would read as a process group. Returns `Gone`
-/// when the process is missing, a zombie, or has a different start token, or
-/// when `kill` reports `ESRCH`. Any other `kill` failure, such as `EPERM`, is
-/// `Denied`.
+/// Sends `signal` to `id` through [`super::send_checked`], which states the
+/// outcomes. `me` is `leash`'s own pid.
 pub(crate) fn send(me: i32, id: ProcId, signal: i32) -> SignalOutcome {
-    if id.pid <= 1 || id.pid == me {
-        return SignalOutcome::Denied;
-    }
-    if !alive(id) {
-        return SignalOutcome::Gone;
-    }
-    // SAFETY: `kill` takes no pointers; `id.pid` is above 1, so it cannot
-    // address a process group or every process.
-    if unsafe { libc::kill(id.pid, signal) } == 0 {
-        return SignalOutcome::Sent;
-    }
-    match io::Error::last_os_error().raw_os_error() {
-        Some(libc::ESRCH) => SignalOutcome::Gone,
-        _ => SignalOutcome::Denied,
-    }
+    send_checked(me, id, signal, start_of)
 }
 
 /// Whether the process with the start token in `id` exists and is not a zombie.
 pub(crate) fn alive(id: ProcId) -> bool {
-    bsd_info(id.pid).is_some_and(|bsd| start_token(&bsd) == id.start)
+    start_of(id.pid) == Some(id.start)
+}
+
+/// The start token of `pid`; `None` if the process is missing or a zombie.
+fn start_of(pid: i32) -> Option<u64> {
+    bsd_info(pid).map(|bsd| start_token(&bsd))
 }
 
 /// The kernel's BSD-level description of `pid`; `None` if the process is
