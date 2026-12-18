@@ -232,7 +232,9 @@ A process `leash` cannot see (see Known gaps) never gets a line.
   shell and Chrome for Testing, started detached: nothing was left. Firefox
   could not be tested on this Mac.
 - Linux in the `rust:1` Docker image (Debian), as root, with `tini` as pid 1.
+- Ubuntu 26.04 (Linux 7.0, x86_64) on a server, under systemd, as an
+  unprivileged user.
 
-Not tested: other macOS versions, Linux outside a container. The macOS calls
+Not tested: other macOS versions. The macOS calls
 are undocumented and may differ on other versions; where they are missing,
 `leash` warns and cleans up nothing.
