@@ -2,9 +2,12 @@
 
 `leash <command>` runs a command and, when it ends, kills every process the
 command started, including ones that detached on purpose. It works on macOS
-and Linux, needs no root and no background service, and signals only processes
-it attributed to that run (see How it works for the one exception). See Known
-gaps for what it cannot see.
+and Linux and needs no root and no background service. It signals only
+processes of that run, with two exceptions: an unrelated process that takes
+over a leftover's pid between `leash`'s last check and the signal (see How it
+works), and a process started during the run by one that was there before the
+command, once cut off from it (see Known gaps). See Known gaps also for what
+it cannot see.
 
 ```
 $ leash ./e2e.py
@@ -15,7 +18,9 @@ leash: killed 3 leftover processes: sleep (96833), node (96836), sleep (96839)
 If `e2e.py` starts a dev server, an emulator or a browser and then exits, or
 is interrupted, without stopping them, `leash` stops them. The command behaves
 as it would without `leash`: same terminal, input, output, environment,
-working directory and exit status, and Ctrl-C works.
+working directory and exit status, and Ctrl-C works, though on macOS
+permission dialogs name `leash` instead of your terminal (see
+Troubleshooting).
 
 Windows is not supported.
 
@@ -40,7 +45,8 @@ leash [--keep PATTERN]... [--grace SECONDS] [--quiet] [--] COMMAND [ARGS...]
   `PATTERN`, together with the processes still attached to them. May be
   repeated.
 - `--grace SECONDS` is how long leftovers get to exit after SIGTERM before
-  they get SIGKILL. Decimals are accepted. Default: 5.
+  they get SIGKILL, and how long the command gets after `leash` passes on
+  SIGTERM or SIGHUP to it. Decimals are accepted. Default: 5.
 - `--quiet` does not print the summary line.
 - `--help` prints the usage text and exits.
 - `--version` prints the version and exits.
@@ -70,7 +76,11 @@ Signals:
 
 - `Ctrl-C` and `Ctrl-\` reach the command as usual. `leash` keeps waiting, then
   cleans up.
-- SIGTERM or SIGHUP sent to `leash` is passed to the command. Cleanup follows.
+- SIGTERM or SIGHUP sent to `leash` is passed to the command. If the command
+  is still running after the grace period, rounded up to whole seconds,
+  `leash` kills it with SIGKILL; with `--grace 0`, at once. Cleanup follows.
+  A server that reloads on SIGHUP is therefore stopped, not reloaded, when
+  the SIGHUP goes to `leash`.
 - A second interrupt while `leash` waits out the grace period skips the wait
   and kills at once.
 
@@ -126,10 +136,12 @@ together with the processes they start, as long as those stay attached to
 them.
 
 On both platforms `leash` reads a process's start time right before it sends a
-signal and skips the process if the time changed, so a reused pid is skipped.
-The check and the signal are two separate steps. In theory the process could
-exit and its pid be given to an unrelated process in between, and that process
-would get the signal. `leash` never signals pid 0, pid 1 or itself.
+signal and skips the process if the time changed, so a pid that was given to
+another process after `leash` found the first one is skipped. The check and
+the signal are two separate steps, though. In theory the process could exit
+and its pid be given to an unrelated process in between, and that process
+would get the signal. This is the first exception named at the top; the
+second is in Known gaps. `leash` never signals pid 0, pid 1 or itself.
 
 ## Known gaps
 

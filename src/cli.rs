@@ -15,8 +15,9 @@ Run COMMAND and, when it ends, terminate every process it started.
 Options:
   --keep PATTERN   Spare leftover processes whose command line contains PATTERN.
                    May be repeated.
-  --grace SECONDS  How long leftovers get to exit after SIGTERM before SIGKILL.
-                   Decimals are accepted. Default: 5.
+  --grace SECONDS  How long leftovers get to exit after SIGTERM before SIGKILL,
+                   and how long the command gets after leash passes on SIGTERM
+                   or SIGHUP to it. Decimals are accepted. Default: 5.
   --quiet          Do not print the summary line.
   --help           Print this help and exit.
   --version        Print the version and exit.
