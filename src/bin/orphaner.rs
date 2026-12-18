@@ -12,6 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Command};
+#[cfg(not(target_os = "linux"))]
 use std::ptr::null_mut;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,7 +147,7 @@ fn stay(pidfile: &Path, options: &LeaveFlags) -> ! {
         let main = unsafe { libc::pthread_self() };
         let pidfile = pidfile.to_owned();
         thread::spawn(move || {
-            join(main);
+            wait_for_exit(main);
             live(&pidfile)
         });
         exit_thread();
@@ -174,8 +175,33 @@ fn exit_thread() -> ! {
     }
 }
 
+/// Waits until `main`, the process's main thread, has exited. Fails if that is
+/// not seen within [`LIFETIME`].
+#[cfg(target_os = "linux")]
+fn wait_for_exit(_main: libc::pthread_t) {
+    // Joining a main thread that left through the exit system call never
+    // returned on Ubuntu 26.04 (glibc 2.43, Linux 7.0). The state field of
+    // /proc/self/stat describes the main thread and turns to `Z` once it exits.
+    let deadline = Instant::now() + LIFETIME;
+    loop {
+        let stat = fs::read_to_string("/proc/self/stat")
+            .unwrap_or_else(|err| fail(&format!("/proc/self/stat: {err}")));
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next());
+        if state == Some("Z") {
+            return;
+        }
+        if Instant::now() >= deadline {
+            fail("the main thread did not exit");
+        }
+        thread::sleep(POLL);
+    }
+}
+
 /// Waits until `thread` has exited. Fails if it cannot be joined.
-fn join(thread: libc::pthread_t) {
+#[cfg(not(target_os = "linux"))]
+fn wait_for_exit(thread: libc::pthread_t) {
     // SAFETY: `thread` is joinable and no other thread joins it; a null
     // pointer discards its exit value.
     let err = unsafe { libc::pthread_join(thread, null_mut()) };
