@@ -1,0 +1,20 @@
+[package]
+name = "leash"
+version = "0.1.0"
+edition = "2024"
+default-run = "leash"
+
+[dependencies]
+libc = "0.2"
+
+[features]
+fixtures = []
+
+[[bin]]
+name = "leash"
+path = "src/main.rs"
+
+[[bin]]
+name = "orphaner"
+path = "src/bin/orphaner.rs"
+required-features = ["fixtures"]
