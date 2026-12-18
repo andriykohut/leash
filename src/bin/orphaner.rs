@@ -12,6 +12,7 @@ use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Command};
+use std::ptr::null_mut;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use libc::{SIG_DFL, SIG_IGN, SIGTERM, c_int};
 
-const USAGE: &str = "usage: orphaner hold SECONDS EXIT_CODE | hold-ignoring-term SECONDS | die SIGNAL_NUMBER | leave PIDFILE [detach] [clean-env] [ignore-term] [respawn] | leave-exec PIDFILE PROGRAM [ARGS...]";
+const USAGE: &str = "usage: orphaner hold SECONDS EXIT_CODE | hold-ignoring-term SECONDS | die SIGNAL_NUMBER | leave PIDFILE [detach] [clean-env] [ignore-term] [respawn] [leader-exits] | leave-exec PIDFILE PROGRAM [ARGS...]";
 
 /// The mode that `leave ... clean-env` re-executes into: `orphaner leftover PIDFILE FLAGS...`.
 const LEFTOVER: &str = "leftover";
@@ -46,6 +47,7 @@ struct LeaveFlags {
     detach: bool,
     clean_env: bool,
     on_term: OnTerm,
+    leader_exits: bool,
 }
 
 fn main() {
@@ -69,7 +71,7 @@ fn main() {
             fail(&format!("signal {signal} did not end the process"));
         }
         ["leave", pidfile, flags @ ..] => leave(Path::new(pidfile), flags),
-        [LEFTOVER, pidfile, flags @ ..] => stay(Path::new(pidfile), leave_flags(flags).on_term),
+        [LEFTOVER, pidfile, flags @ ..] => stay(Path::new(pidfile), &leave_flags(flags)),
         ["leave-exec", pidfile, program, args @ ..] => {
             leave_exec(Path::new(pidfile), program, args)
         }
@@ -93,7 +95,7 @@ fn leave(pidfile: &Path, flags: &[&str]) -> ! {
                 .exec();
             fail(&format!("cannot re-execute: {err}"));
         }
-        stay(pidfile, options.on_term);
+        stay(pidfile, &options);
     }
     while !pidfile.exists() {
         thread::sleep(POLL);
@@ -106,6 +108,7 @@ fn leave_flags(flags: &[&str]) -> LeaveFlags {
         detach: false,
         clean_env: false,
         on_term: OnTerm::Die,
+        leader_exits: false,
     };
     for flag in flags {
         match *flag {
@@ -113,6 +116,7 @@ fn leave_flags(flags: &[&str]) -> LeaveFlags {
             "clean-env" => options.clean_env = true,
             "ignore-term" => options.on_term = OnTerm::Ignore,
             "respawn" => options.on_term = OnTerm::Respawn,
+            "leader-exits" => options.leader_exits = true,
             _ => fail(USAGE),
         }
     }
@@ -122,10 +126,14 @@ fn leave_flags(flags: &[&str]) -> LeaveFlags {
 /// Runs as a leftover: sets up the reaction to SIGTERM, writes this process's
 /// pid to `pidfile`, then sleeps for [`LIFETIME`]. A `Respawn` leftover that
 /// receives SIGTERM starts a replacement instead and exits.
-fn stay(pidfile: &Path, on_term: OnTerm) -> ! {
+///
+/// With `leader_exits`, the main thread exits first and a second thread does
+/// the rest, writing the pid only once the main thread is gone. On Linux the
+/// process then shows state `Z` while it still runs.
+fn stay(pidfile: &Path, options: &LeaveFlags) -> ! {
     close_inherited_fds(&[]);
     silence_stdio();
-    match on_term {
+    match options.on_term {
         OnTerm::Die => set_disposition(SIGTERM, SIG_DFL),
         OnTerm::Ignore => set_disposition(SIGTERM, SIG_IGN),
         OnTerm::Respawn => set_disposition(
@@ -133,6 +141,54 @@ fn stay(pidfile: &Path, on_term: OnTerm) -> ! {
             on_sigterm as extern "C" fn(c_int) as libc::sighandler_t,
         ),
     }
+    if options.leader_exits {
+        // SAFETY: pthread_self has no preconditions.
+        let main = unsafe { libc::pthread_self() };
+        let pidfile = pidfile.to_owned();
+        thread::spawn(move || {
+            join(main);
+            live(&pidfile)
+        });
+        exit_thread();
+    }
+    live(pidfile)
+}
+
+/// Ends the calling thread; the process's other threads run on.
+fn exit_thread() -> ! {
+    #[cfg(target_os = "linux")]
+    {
+        // glibc's pthread_exit unwinds the stack. The catch_unwind that Rust
+        // puts around main catches that unwind, and glibc then aborts the
+        // process with "FATAL: exception not rethrown".
+        // SAFETY: the exit system call ends only the calling thread and skips
+        // unwinding, so no destructor of the abandoned frames runs.
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+        unreachable!("the exit system call returned");
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: on macOS, pthread_exit runs the thread's cleanup handlers
+        // without unwinding its stack.
+        unsafe { libc::pthread_exit(null_mut()) }
+    }
+}
+
+/// Waits until `thread` has exited. Fails if it cannot be joined.
+fn join(thread: libc::pthread_t) {
+    // SAFETY: `thread` is joinable and no other thread joins it; a null
+    // pointer discards its exit value.
+    let err = unsafe { libc::pthread_join(thread, null_mut()) };
+    if err != 0 {
+        fail(&format!(
+            "pthread_join: {}",
+            io::Error::from_raw_os_error(err)
+        ));
+    }
+}
+
+/// The rest of [`stay`], after the reaction to SIGTERM is set up.
+fn live(pidfile: &Path) -> ! {
     write_pid(pidfile);
     let deadline = Instant::now() + LIFETIME;
     while !TERMINATED.load(Ordering::SeqCst) {

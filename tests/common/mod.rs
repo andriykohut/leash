@@ -76,12 +76,16 @@ pub fn alive(pid: i32) -> bool {
     exists && !(cfg!(target_os = "linux") && zombie(pid))
 }
 
-/// Whether `/proc/<pid>/stat` shows state `Z`. Linux only.
+/// Whether `/proc/<pid>/stat` shows state `Z` and `/proc/<pid>/task` lists at
+/// most one thread. Linux shows `Z` for a process whose main thread has
+/// exited while its other threads run on. Linux only.
 fn zombie(pid: i32) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     // The state follows the command name, which is in parentheses and may itself contain ')'.
-    stat.rsplit_once(')')
-        .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    let state_z = stat
+        .rsplit_once(')')
+        .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
+    state_z && fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |tasks| tasks.count()) <= 1
 }
 
 /// Whether `pid` stops being [`alive`] within `limit`.

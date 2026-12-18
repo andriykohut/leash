@@ -59,7 +59,7 @@ impl System for Subreaper {
         let ours = procfs::descendants(self.me, &parents);
         stats
             .into_iter()
-            .filter(|s| s.state != 'Z' && ours.contains(&s.pid))
+            .filter(|s| ours.contains(&s.pid) && !zombie(s))
             .map(describe)
             .collect()
     }
@@ -96,14 +96,25 @@ fn stat(pid: i32) -> Option<Stat> {
     procfs::parse_stat(&String::from_utf8_lossy(&raw))
 }
 
-/// The start token of `pid`; `None` if the process is missing or a zombie.
+/// The start token of `pid`; `None` if the process is missing or a [`zombie`].
 fn start_of(pid: i32) -> Option<u64> {
-    stat(pid).filter(|s| s.state != 'Z').map(|s| s.starttime)
+    stat(pid).filter(|s| !zombie(s)).map(|s| s.starttime)
+}
+
+/// Whether the process in `stat` has ended and waits to be reaped.
+///
+/// Linux also shows state `Z` for a process whose main thread has exited while
+/// its other threads run on. That process is not a zombie: `/proc/<pid>/task`
+/// lists more than one thread, and `kill` on its pid reaches them. A `Z`
+/// process whose `task` directory cannot be read counts as a zombie.
+fn zombie(stat: &Stat) -> bool {
+    stat.state == 'Z'
+        && fs::read_dir(format!("/proc/{}/task", stat.pid)).map_or(0, |tasks| tasks.count()) <= 1
 }
 
 /// The description of the process in `stat`. Its command line is the process
 /// name when `/proc/<pid>/cmdline` is empty or cannot be read, as when the
-/// process has just exited.
+/// process or its main thread has just exited.
 fn describe(stat: Stat) -> ProcInfo {
     let text = fs::read(format!("/proc/{}/cmdline", stat.pid))
         .map(|raw| procfs::cmdline_text(&raw))

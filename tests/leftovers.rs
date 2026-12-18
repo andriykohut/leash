@@ -31,6 +31,12 @@ fn kills_detached_with_cleared_environment() {
 }
 
 #[test]
+fn kills_a_process_whose_main_thread_exited() {
+    let (_, f) = left("leader-exits", &[], &["leader-exits"]);
+    assert!(gone_within(read_pid(&f), Duration::from_secs(2)));
+}
+
+#[test]
 fn says_what_it_killed() {
     let (r, f) = left("says", &[], &[]);
     assert_eq!(
