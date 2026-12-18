@@ -26,6 +26,12 @@ Windows is not supported.
 
 ## Install
 
+Each [release](https://github.com/andriykohut/leash/releases) has prebuilt
+binaries for macOS on Apple Silicon and for Linux on x86_64 and arm64 (static,
+so they run on any distribution). Unpack one and put `leash` on your `PATH`.
+On macOS, a file downloaded with a browser is quarantined and will not run;
+`xattr -d com.apple.quarantine leash` clears that.
+
 From a checkout of this repository, with a recent stable Rust toolchain (the
 crate uses edition 2024):
 
