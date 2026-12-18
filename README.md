@@ -41,6 +41,17 @@ cargo install --path .
 
 This puts `leash` in `~/.cargo/bin`.
 
+## For coding agents
+
+[`skills/leash/SKILL.md`](skills/leash/SKILL.md) is an agent skill that tells
+coding agents such as Claude Code when and how to run commands under `leash`.
+To make it available in all your projects:
+
+```
+mkdir -p ~/.claude/skills/leash
+curl -fsSL https://raw.githubusercontent.com/andriykohut/leash/main/skills/leash/SKILL.md -o ~/.claude/skills/leash/SKILL.md
+```
+
 ## Usage
 
 ```
