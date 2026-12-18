@@ -73,12 +73,13 @@ pub fn read_pid(file: &Path) -> i32 {
 pub fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 delivers nothing; kill only reports whether the pid exists.
     let exists = unsafe { libc::kill(pid, 0) } == 0;
-    exists && !(cfg!(target_os = "linux") && zombie(pid))
+    exists && !zombie(pid)
 }
 
 /// Whether `/proc/<pid>/stat` shows state `Z` and `/proc/<pid>/task` lists at
 /// most one thread. Linux shows `Z` for a process whose main thread has
-/// exited while its other threads run on. Linux only.
+/// exited while its other threads run on.
+#[cfg(target_os = "linux")]
 fn zombie(pid: i32) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     // The state follows the command name, which is in parentheses and may itself contain ')'.
@@ -86,6 +87,20 @@ fn zombie(pid: i32) -> bool {
         .rsplit_once(')')
         .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'));
     state_z && fs::read_dir(format!("/proc/{pid}/task")).map_or(0, |tasks| tasks.count()) <= 1
+}
+
+/// Whether the kernel reports `pid` as a zombie. A killed leftover whose
+/// parent is launchd stays one until launchd reaps it. False if `pid` cannot
+/// be inspected.
+#[cfg(target_os = "macos")]
+fn zombie(pid: i32) -> bool {
+    // SAFETY: proc_bsdinfo is plain data, for which all zero bytes is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: `info` is a writable proc_bsdinfo of `size` bytes.
+    let written =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    written == size && info.pbi_status == libc::SZOMB
 }
 
 /// Whether `pid` stops being [`alive`] within `limit`.

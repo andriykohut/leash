@@ -58,7 +58,7 @@ fn quiet_says_nothing() {
 fn kills_stubborn_after_grace() {
     let (r, f) = left("stubborn", &["--grace", "1"], &["ignore-term"]);
     assert!(r.elapsed >= Duration::from_secs(1) && r.elapsed < Duration::from_secs(4));
-    assert!(!alive(read_pid(&f)));
+    assert!(!alive(read_pid(&f)), "leash said: {}", r.stderr);
 }
 
 #[test]
