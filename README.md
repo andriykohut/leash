@@ -181,9 +181,16 @@ leash: warning: cannot track processes on this system; nothing will be cleaned u
 
 The same warning appears without `LEASH_TRACKING` when the system cannot be
 tracked: on macOS when the responsibility calls are missing, the re-execution
-fails or the command is not attributed to `leash`, on Linux when the kernel
-refuses to make `leash` a subreaper. The command still runs; nothing is cleaned
-up.
+fails or the command is not attributed to `leash`, on Linux when `/proc`
+cannot be read or the kernel refuses to make `leash` a subreaper. The command
+still runs; nothing is cleaned up.
+
+On Linux, if `/proc` can no longer be read when the command ends, `leash`
+cannot find the leftovers and prints this warning:
+
+```
+leash: warning: cannot read /proc; leftovers may still be running
+```
 
 **A process is still running after the run.** Check, in this order:
 

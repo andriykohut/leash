@@ -17,6 +17,7 @@
 //! A process is identified across pid reuse by its pid and the `starttime`
 //! field of `/proc/<pid>/stat`.
 
+use std::cell::Cell;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
@@ -27,24 +28,35 @@ use super::procfs::{self, Stat};
 use super::{NO_TRACKING_WARNING, NoTracking, send_checked};
 use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
 
+/// Printed once when `/proc` cannot be read at cleanup, so the run's leftovers
+/// cannot be found.
+const PROC_UNREADABLE_WARNING: &str =
+    "leash: warning: cannot read /proc; leftovers may still be running";
+
 /// Makes `leash` a child subreaper and returns the backend that finds its
 /// descendants, apart from those it already has. Must run before the command
 /// starts.
 ///
 /// Prints [`NO_TRACKING_WARNING`] to stderr and returns [`NoTracking`] when
-/// `LEASH_TRACKING` is `off` or the kernel refuses.
+/// `LEASH_TRACKING` is `off`, when `/proc` cannot be read, or when the kernel
+/// refuses.
 pub fn setup() -> Box<dyn System> {
     let off = env::var_os("LEASH_TRACKING").is_some_and(|value| value == "off");
-    if off || !become_subreaper() {
-        // A closed or broken stderr must not keep the command from running.
-        let _ = writeln!(io::stderr(), "{NO_TRACKING_WARNING}");
-        return Box::new(NoTracking);
-    }
     let me = process::id() as i32;
-    Box::new(Subreaper {
-        me,
-        before: descendants(me, all_stats()).map(|s| id_of(&s)).collect(),
-    })
+    // Read first, so that when it fails `leash` does not adopt orphans it will not clean up.
+    let stats = if off { None } else { all_stats(me) };
+    match stats {
+        Some(stats) if become_subreaper() => Box::new(Subreaper {
+            me,
+            before: descendants(me, stats).map(|s| id_of(&s)).collect(),
+            warned: Cell::new(false),
+        }),
+        _ => {
+            // A closed or broken stderr must not keep the command from running.
+            let _ = writeln!(io::stderr(), "{NO_TRACKING_WARNING}");
+            Box::new(NoTracking)
+        }
+    }
 }
 
 fn become_subreaper() -> bool {
@@ -60,12 +72,23 @@ struct Subreaper {
     me: i32,
     /// The descendants `leash` had before the command started.
     before: Vec<ProcId>,
+    /// Whether [`PROC_UNREADABLE_WARNING`] has been printed.
+    warned: Cell<bool>,
 }
 
 impl System for Subreaper {
+    /// When `/proc` cannot be read, returns no leftovers, and the first time
+    /// also prints [`PROC_UNREADABLE_WARNING`] to stderr.
     fn leftovers(&self) -> Vec<ProcInfo> {
         reap_ended_children();
-        let stats = all_stats()
+        let Some(stats) = all_stats(self.me) else {
+            if !self.warned.replace(true) {
+                // A closed or broken stderr must not change how `leash` ends.
+                let _ = writeln!(io::stderr(), "{PROC_UNREADABLE_WARNING}");
+            }
+            return Vec::new();
+        };
+        let stats = stats
             .into_iter()
             .filter(|s| !self.before.contains(&id_of(s)))
             .collect();
@@ -99,9 +122,12 @@ fn descendants(root: i32, stats: Vec<Stat>) -> impl Iterator<Item = Stat> {
     stats.into_iter().filter(move |s| ours.contains(&s.pid))
 }
 
-/// The `/proc/<pid>/stat` of every listed process that is still there.
-fn all_stats() -> Vec<Stat> {
-    all_pids().filter_map(stat).collect()
+/// The `/proc/<pid>/stat` of every listed process that is still there; `None`
+/// if `/proc` cannot be read or does not list `leash` (`me`), as when nothing
+/// is mounted there.
+fn all_stats(me: i32) -> Option<Vec<Stat>> {
+    let stats: Vec<Stat> = all_pids().filter_map(stat).collect();
+    stats.iter().any(|s| s.pid == me).then_some(stats)
 }
 
 /// Every pid listed under `/proc`; none if `/proc` cannot be read.
