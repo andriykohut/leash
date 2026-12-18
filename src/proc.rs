@@ -10,7 +10,8 @@
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ProcId {
     pub pid: i32,
-    /// Opaque per-OS start-time token. Only equality is meaningful.
+    /// Opaque per-OS start-time token. Outside the backend that made it, only
+    /// equality is meaningful.
     pub start: u64,
 }
 

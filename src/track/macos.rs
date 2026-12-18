@@ -76,12 +76,18 @@ fn symbol(name: &CStr) -> Option<*mut c_void> {
 /// environment. On success that does not return, and the new image calls
 /// `setup` again. Prints [`NO_TRACKING_WARNING`] to stderr and returns
 /// [`NoTracking`] when `LEASH_TRACKING` is `off`, when either call is missing,
-/// when the re-exec fails, or when a re-executed `leash` is still not
-/// responsible for itself.
+/// when the re-exec fails, when a re-executed `leash` is still not
+/// responsible for itself, or when `leash` cannot read its own start time.
 pub fn setup() -> Box<dyn System> {
     let me = process::id() as i32;
-    match take_responsibility(me) {
-        Some(responsibility) => Box::new(Tracking { responsibility, me }),
+    let tracking = take_responsibility(me).and_then(|responsibility| {
+        Some(Tracking {
+            responsibility,
+            me: info(me)?.id,
+        })
+    });
+    match tracking {
+        Some(tracking) => Box::new(tracking),
         None => {
             // A closed or broken stderr must not keep the command from running.
             let _ = writeln!(io::stderr(), "{NO_TRACKING_WARNING}");
@@ -165,28 +171,48 @@ fn c_array(strings: &[CString]) -> Vec<*mut c_char> {
         .collect()
 }
 
-/// The run's processes are the ones whose responsible process is `leash`.
+/// The run's processes are the ones that [`belongs_to_run`] accepts.
 struct Tracking {
     responsibility: Responsibility,
-    me: i32,
+    /// `leash` itself.
+    me: ProcId,
 }
 
 impl System for Tracking {
     fn leftovers(&self) -> Vec<ProcInfo> {
         all_pids()
             .into_iter()
-            .filter(|&pid| pid != self.me && self.responsibility.responsible_for(pid) == self.me)
-            .filter_map(info)
+            .filter_map(|pid| {
+                let id = ProcId {
+                    pid,
+                    start: start_token(&bsd_info(pid)?),
+                };
+                if !belongs_to_run(self.me, id, |pid| self.responsibility.responsible_for(pid)) {
+                    return None;
+                }
+                // A different start token means the pid was reused since `id` was read.
+                info(pid).filter(|p| p.id == id)
+            })
             .collect()
     }
 
     fn signal(&self, id: ProcId, signal: i32) -> SignalOutcome {
-        send(self.me, id, signal)
+        send(self.me.pid, id, signal)
     }
 
     fn is_alive(&self, id: ProcId) -> bool {
         alive(id)
     }
+}
+
+/// Whether the process `id` is part of the run of `leash` (`me`). `leash`
+/// itself is not. `responsible_for` gives a process's responsible pid; it is
+/// called only for a process that did not start before `leash`.
+fn belongs_to_run(me: ProcId, id: ProcId, responsible_for: impl FnOnce(i32) -> i32) -> bool {
+    // The record may name a bare pid, so a process left by an earlier holder
+    // of `leash`'s pid could read as attributed to `leash`; nothing that
+    // started before `leash` can be part of its run.
+    id.pid != me.pid && id.start >= me.start && responsible_for(id.pid) == me.pid
 }
 
 /// Every pid the kernel lists, including pid 0 and processes of other users.
@@ -437,5 +463,36 @@ mod tests {
         assert_eq!(send(me(), init, 0), SignalOutcome::Denied);
         let kernel = ProcId { pid: 0, start: 0 };
         assert_eq!(send(me(), kernel, 0), SignalOutcome::Denied);
+    }
+
+    const LEASH: ProcId = ProcId {
+        pid: 100,
+        start: 5_000,
+    };
+
+    #[test]
+    fn a_process_that_started_before_leash_is_not_part_of_the_run() {
+        let older = ProcId {
+            pid: 200,
+            start: 4_999,
+        };
+        assert!(!belongs_to_run(LEASH, older, |_| LEASH.pid));
+    }
+
+    #[test]
+    fn a_process_attributed_to_leash_since_it_started_is_part_of_the_run() {
+        for start in [5_000, 5_001] {
+            let id = ProcId { pid: 200, start };
+            assert!(belongs_to_run(LEASH, id, |_| LEASH.pid));
+        }
+    }
+
+    #[test]
+    fn a_process_attributed_to_another_is_not_part_of_the_run() {
+        let id = ProcId {
+            pid: 200,
+            start: 5_001,
+        };
+        assert!(!belongs_to_run(LEASH, id, |_| 300));
     }
 }
