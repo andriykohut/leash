@@ -3,7 +3,7 @@
 `leash <command>` runs a command and, when it ends, kills every process the
 command started, including ones that detached on purpose. It works on macOS
 and Linux, needs no root and no background service, and never signals a
-process it cannot attribute to that run.
+process it cannot attribute to that run. See Known gaps for what it cannot see.
 
 ```
 $ leash ./e2e.py
@@ -117,8 +117,9 @@ read from `/proc`. `leash` reaps the orphans it adopts so they do not pile up
 as zombies.
 
 On both platforms `leash` checks a process's start time right before it sends a
-signal, so a pid that was reused by an unrelated process is never signalled. It
-never signals pid 0, pid 1 or itself.
+signal, so a reused pid is skipped. The check and the signal are not one atomic
+step, but the gap is a few instructions wide. It never signals pid 0, pid 1 or
+itself.
 
 ## Known gaps
 
@@ -184,7 +185,8 @@ still runs; nothing is cleaned up.
 **`leash` killed something you wanted to keep.** Add `--keep PATTERN`, where
 the pattern is part of that process's command line, as shown by `ps -o args`.
 
-**No summary line.** Either nothing was left behind, or `--quiet` was given.
+**No summary line.** Either `leash` found nothing left, or `--quiet` was given.
+A process `leash` cannot see (see Known gaps) never gets a line.
 
 ## Tested on
 
