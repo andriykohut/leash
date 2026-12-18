@@ -1,0 +1,198 @@
+# leash
+
+`leash <command>` runs a command and, when it ends, kills every process the
+command started, including ones that detached on purpose. It works on macOS
+and Linux, needs no root and no background service, and never signals a
+process it cannot attribute to that run.
+
+```
+$ leash ./e2e.py
+...
+leash: killed 3 leftover processes: sleep (96833), node (96836), sleep (96839)
+```
+
+If `e2e.py` starts a dev server, an emulator or a browser and then exits, or
+is interrupted, without stopping them, `leash` stops them. The command behaves
+as it would without `leash`: same terminal, input, output, environment,
+working directory and exit status, and Ctrl-C works.
+
+Windows is not supported.
+
+## Install
+
+From a checkout of this repository, with a recent stable Rust toolchain (the
+crate uses edition 2024):
+
+```
+cargo install --path .
+```
+
+This puts `leash` in `~/.cargo/bin`.
+
+## Usage
+
+```
+leash [--keep PATTERN]... [--grace SECONDS] [--quiet] [--] COMMAND [ARGS...]
+```
+
+- `--keep PATTERN` spares leftover processes whose command line contains
+  `PATTERN`, together with the processes still attached to them. May be
+  repeated.
+- `--grace SECONDS` is how long leftovers get to exit after SIGTERM before
+  they get SIGKILL. Decimals are accepted. Default: 5.
+- `--quiet` does not print the summary line.
+- `--help` prints the usage text and exits.
+- `--version` prints the version and exits.
+
+Option parsing stops at the first argument that is not an option, so
+everything after the command name belongs to the command:
+`leash npm run dev --port 3000` passes `--port` to `npm`. Use `--` when the
+command name itself starts with a dash.
+
+When the command ends, `leash` sends SIGTERM to every leftover, waits up to
+the grace period, then sends SIGKILL to those still running. It repeats this
+up to five times, because a process can start others while it shuts down.
+
+Examples:
+
+```
+leash ./e2e.py
+leash sh -c './server & sleep 1; pytest'
+leash --keep GradleDaemon ./gradlew test
+leash --grace 0.5 --quiet make check
+```
+
+The second one scopes a background server to one test run: the server dies
+when `pytest` ends, and nothing else on the machine is touched.
+
+Signals:
+
+- `Ctrl-C` and `Ctrl-\` reach the command as usual. `leash` keeps waiting, then
+  cleans up.
+- SIGTERM or SIGHUP sent to `leash` is passed to the command. Cleanup follows.
+- A second interrupt while `leash` waits out the grace period skips the wait
+  and kills at once.
+
+## What it prints
+
+When something was killed, kept or could not be killed, `leash` prints one
+line for each to stderr, in this order:
+
+```
+leash: killed 3 leftover processes: sleep (96833), node (96836), sleep (96839)
+leash: kept 1 process (--keep): java (80000)
+leash: could not kill 2 processes: rootthing (7), x (8)
+```
+
+Each line names the process and its pid, sorted by pid. After five, the line
+ends with `and N more`. Nothing is printed when no leftover was found, or with
+`--quiet`.
+
+## Exit codes
+
+- The command's own exit status.
+- If the command was killed by a signal, `leash` ends by dying from the same
+  signal, so a script that runs it still sees the interrupt.
+- `125`: `leash` itself was used wrongly (unknown option, missing value, no
+  command).
+- `126`: the command was found but cannot be executed.
+- `127`: the command was not found.
+
+## How it works
+
+**macOS.** macOS records, for every process, which process is "responsible" for
+it. A new process inherits the record, and keeps it through a double fork, a
+new session and the death of its parent, as long as the responsible process is
+alive. At startup `leash` re-executes itself in place (same pid, same parent)
+so that it is responsible for itself, then starts the command normally. When
+the command ends, the leftovers are the processes still attributed to `leash`.
+The calls behind this are undocumented, so `leash` looks them up at run time.
+If they are missing, it prints a warning, runs the command and cleans up
+nothing.
+
+**Linux.** `leash` makes itself a child subreaper, so a process whose parent
+dies is handed to `leash` instead of to init, also after a double fork or a new
+session. When the command ends, the leftovers are the descendants of `leash`,
+read from `/proc`. `leash` reaps the orphans it adopts so they do not pile up
+as zombies.
+
+On both platforms `leash` checks a process's start time right before it sends a
+signal, so a pid that was reused by an unrelated process is never signalled. It
+never signals pid 0, pid 1 or itself.
+
+## Known gaps
+
+- Processes started through a service manager are not attributed to the
+  command and are left alone: apps opened with `open`, `brew services`,
+  `systemd-run` and Docker containers.
+- If `leash` itself is killed with `kill -9`, it cannot clean up. On macOS the
+  attribution is lost when `leash` dies.
+- A `leash` inside another `leash` cleans up its own run. The two platforms
+  differ when the inner one does not finish its job:
+  - macOS: if the inner `leash` is killed with `kill -9`, the outer one does
+    not see what it left, because the attribution died with the inner
+    `leash`. A process the inner run spared with `--keep` is also spared by the
+    outer one.
+  - Linux: the outer `leash` adopts what a `kill -9`ed inner one left and kills
+    it. It also kills a process the inner run spared with `--keep`, unless the
+    outer run has a matching `--keep`.
+- macOS only: a leftover that runs as root or another user, for example one
+  started through `sudo`, cannot be attributed. It is neither killed nor
+  mentioned in the summary. On Linux `leash` finds it and reports it as "could
+  not kill".
+- macOS only: a process that makes itself responsible for itself is invisible
+  to `leash`. Chromium's GPU process does this. It is cleaned up only because
+  it exits when its browser is killed. Any such process that outlives its
+  parent is not found.
+
+## Troubleshooting
+
+**macOS asks "leash would like to access ...".** Under `leash`, macOS asks on
+behalf of `leash`, not your terminal. The dialog appears the first time the
+command touches a protected place (Documents, Desktop, Downloads, iCloud
+Drive, removable or network volumes) or the local network, even if the
+terminal already has access. The answer is remembered for that build of
+`leash`. After an upgrade or a rebuild the dialogs come back, because the
+binary is ad-hoc signed.
+
+**You want no dialogs, or no tracking at all.** Set `LEASH_TRACKING=off`. The
+command then runs with no tracking: `leash` prints one warning and cleans up
+nothing, so macOS has nothing to ask about.
+
+```
+$ LEASH_TRACKING=off leash ./e2e.py
+leash: warning: cannot track processes on this system; nothing will be cleaned up
+```
+
+The same warning appears without `LEASH_TRACKING` when the system cannot be
+tracked: on macOS when the responsibility calls are missing or the re-execution
+fails, on Linux when the kernel refuses to make `leash` a subreaper. The command
+still runs; nothing is cleaned up.
+
+**A process is still running after the run.** Check, in this order:
+
+1. Was it started through `open`, `brew services`, `systemd-run` or Docker?
+   Those are not attributed to the command; see Known gaps.
+2. Does the summary show it under `kept`? A `--keep` pattern matched its
+   command line (or the command line of a process it is attached to).
+3. Does the summary show it under `could not kill`? `leash` is not allowed to
+   signal it, usually because it runs as another user. Stop it yourself, for
+   example with `sudo kill`.
+4. On macOS, is it a leftover of another user, or one that disclaims
+   responsibility for itself? See Known gaps.
+
+**`leash` killed something you wanted to keep.** Add `--keep PATTERN`, where
+the pattern is part of that process's command line, as shown by `ps -o args`.
+
+**No summary line.** Either nothing was left behind, or `--quiet` was given.
+
+## Tested on
+
+- macOS 27.2.1 on Apple Silicon. This includes Playwright's headless Chromium
+  shell and Chrome for Testing, started detached: nothing was left. Firefox
+  could not be tested on this Mac.
+- Linux in the `rust:1` Docker image (Debian), as root, with `tini` as pid 1.
+
+Not tested: other macOS versions, Linux outside a container. The macOS calls
+are undocumented and may differ on other versions; where they are missing,
+`leash` warns and cleans up nothing.
