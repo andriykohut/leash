@@ -100,6 +100,130 @@ fn guard_variable_does_not_reach_the_command() {
 }
 
 #[test]
+fn inherited_guard_variable_does_not_stop_tracking() {
+    let f = pidfile("foreign-guard");
+    let r = leash_env(
+        &[ORPHANER, "leave", f.to_str().unwrap(), "detach"],
+        &[("LEASH_REEXEC", "1")],
+    );
+    let pid = read_pid(&f);
+    let gone = gone_within(pid, Duration::from_secs(2));
+    if !gone {
+        kill_now(pid);
+    }
+    assert!(gone);
+    assert_eq!(
+        r.stderr.trim(),
+        format!("leash: killed 1 leftover process: orphaner ({pid})")
+    );
+}
+
+#[test]
+fn guard_variable_with_own_pid_and_no_responsibility_warns() {
+    // `exec` keeps the shell's pid, so `leash` finds its own pid in the guard
+    // and takes itself for a re-execution that did not make it responsible.
+    let script = format!("LEASH_REEXEC=$$ exec {LEASH} /usr/bin/true");
+    let out = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), WARNING);
+}
+
+/// Runs `script` with `/bin/sh` in a detached shell whose responsible process
+/// has died, as for a shell in a tmux server that outlived the terminal app it
+/// was started from, and returns once the script has ended. A `leash` killed
+/// with SIGKILL plays the dead responsible process. `script` must not end the
+/// shell itself.
+fn in_orphaned_shell(dir: &Path, script: &str) {
+    let (shell, command) = (dir.join("shell.pid"), dir.join("command.pid"));
+    let (go, done) = (dir.join("go"), dir.join("done"));
+    let inner = dir.join("inner.sh");
+    std::fs::write(
+        &inner,
+        format!(
+            "n=0; while [ ! -e {go} ] && [ $n -lt 200 ]; do /bin/sleep 0.05; n=$((n+1)); done\n\
+             [ -e {go} ] || exit 1\n\
+             {script}\n\
+             echo 1 > {done}.tmp && mv {done}.tmp {done}\n",
+            go = go.display(),
+            done = done.display(),
+        ),
+    )
+    .unwrap();
+    let outer_script = format!(
+        "echo $$ > {c}.tmp && mv {c}.tmp {c}; {ORPHANER} leave-exec {s} /bin/sh {i}; exec /bin/sleep 60",
+        c = command.display(),
+        s = shell.display(),
+        i = inner.display(),
+    );
+    let mut outer = Command::new(LEASH)
+        .args(["/bin/sh", "-c", &outer_script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    read_pid(&shell);
+    let command = read_pid(&command);
+    kill_now(outer.id() as i32);
+    outer.wait().unwrap();
+    kill_now(command);
+    std::fs::write(&go, "").unwrap();
+    read_pid(&done);
+}
+
+#[test]
+fn tracks_when_started_where_the_responsible_process_is_dead() {
+    let d = scratch("dead-responsible");
+    let (left, err) = (d.join("p.pid"), d.join("err"));
+    in_orphaned_shell(
+        &d,
+        &format!(
+            "{LEASH} {ORPHANER} leave {} detach 2> {}",
+            left.display(),
+            err.display()
+        ),
+    );
+    let pid = read_pid(&left);
+    let gone = gone_within(pid, Duration::from_secs(2));
+    if !gone {
+        kill_now(pid);
+    }
+    assert!(gone);
+    assert_eq!(
+        std::fs::read_to_string(&err).unwrap().trim(),
+        format!("leash: killed 1 leftover process: orphaner ({pid})")
+    );
+}
+
+#[test]
+fn warns_when_the_command_is_not_attributed_to_leash() {
+    let d = scratch("not-attributed");
+    let (left, err) = (d.join("p.pid"), d.join("err"));
+    // The guard makes `leash` skip the re-execution, and the dead responsible
+    // process makes it look responsible for itself, so only the check on the
+    // command can tell that nothing will be attributed to it.
+    in_orphaned_shell(
+        &d,
+        &format!(
+            "/bin/sh -c 'LEASH_REEXEC=$$ exec {LEASH} {ORPHANER} leave {} detach' 2> {}",
+            left.display(),
+            err.display()
+        ),
+    );
+    let pid = read_pid(&left);
+    let survived = alive(pid);
+    if survived {
+        kill_now(pid);
+    }
+    assert!(survived);
+    assert_eq!(std::fs::read_to_string(&err).unwrap().trim(), WARNING);
+}
+
+#[test]
 fn process_id_is_unchanged_by_setup() {
     let c = Command::new(LEASH)
         .args(["/bin/sh", "-c", "echo $PPID"])

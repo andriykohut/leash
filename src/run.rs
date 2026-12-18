@@ -104,7 +104,8 @@ pub fn interrupts() -> usize {
     INTERRUPTS.load(SeqCst)
 }
 
-/// Runs `command` and waits for it to end.
+/// Runs `command` and waits for it to end. `started` gets the command's pid as
+/// soon as it has started, before `run` waits.
 ///
 /// The command inherits `leash`'s stdio, environment (minus `LEASH_REEXEC`),
 /// working directory and process group. A signal ignored when `leash` started
@@ -112,7 +113,7 @@ pub fn interrupts() -> usize {
 /// resets to the default. Fails without running anything when the program
 /// cannot be started. Any other child that ends meanwhile is reaped and
 /// ignored. `command` must not be empty.
-pub fn run(command: &[OsString]) -> Result<CommandEnd, SpawnError> {
+pub fn run(command: &[OsString], started: impl FnOnce(i32)) -> Result<CommandEnd, SpawnError> {
     let program = &command[0];
     let mut cmd = Command::new(program);
     cmd.args(&command[1..])
@@ -135,6 +136,7 @@ pub fn run(command: &[OsString]) -> Result<CommandEnd, SpawnError> {
         };
     }
     let pid = cmd.spawn().map_err(|err| spawn_error(program, &err))?.id() as i32;
+    started(pid);
 
     COMMAND.store(pid, SeqCst);
     let pending = PENDING_STOP.swap(0, SeqCst);

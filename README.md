@@ -108,8 +108,9 @@ alive. At startup `leash` re-executes itself in place (same pid, same parent)
 so that it is responsible for itself, then starts the command normally. When
 the command ends, the leftovers are the processes still attributed to `leash`.
 The calls behind this are undocumented, so `leash` looks them up at run time.
-If they are missing, it prints a warning, runs the command and cleans up
-nothing.
+If they are missing, or macOS names another process as responsible for the
+command just after it starts, `leash` prints a warning, runs the command and
+cleans up nothing.
 
 **Linux.** `leash` makes itself a child subreaper, so a process whose parent
 dies is handed to `leash` instead of to init, also after a double fork or a new
@@ -179,9 +180,10 @@ leash: warning: cannot track processes on this system; nothing will be cleaned u
 ```
 
 The same warning appears without `LEASH_TRACKING` when the system cannot be
-tracked: on macOS when the responsibility calls are missing or the re-execution
-fails, on Linux when the kernel refuses to make `leash` a subreaper. The command
-still runs; nothing is cleaned up.
+tracked: on macOS when the responsibility calls are missing, the re-execution
+fails or the command is not attributed to `leash`, on Linux when the kernel
+refuses to make `leash` a subreaper. The command still runs; nothing is cleaned
+up.
 
 **A process is still running after the run.** Check, in this order:
 

@@ -13,7 +13,7 @@ mod macos;
 #[cfg(any(target_os = "linux", test))]
 mod procfs;
 
-use std::io;
+use std::io::{self, Write};
 
 use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
 
@@ -51,6 +51,17 @@ pub fn setup() -> Box<dyn System> {
     #[cfg(target_os = "linux")]
     {
         linux::setup()
+    }
+}
+
+/// Replaces `system` with [`NoTracking`] and prints [`NO_TRACKING_WARNING`] to
+/// stderr when [`System::tracks`] says that what the command, just started
+/// with pid `command`, starts will not be found.
+pub fn confirm(system: &mut Box<dyn System>, command: i32) {
+    if !system.tracks(command) {
+        // A closed or broken stderr must not change how the command runs.
+        let _ = writeln!(io::stderr(), "{NO_TRACKING_WARNING}");
+        *system = Box::new(NoTracking);
     }
 }
 

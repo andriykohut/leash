@@ -43,4 +43,12 @@ pub trait System {
 
     /// Whether the process with the start token in `id` is still running.
     fn is_alive(&self, id: ProcId) -> bool;
+
+    /// Whether what the command starts will be attributed to this run, judged
+    /// from the command itself right after it started with pid `command`.
+    /// False only when the backend sees that it will not. A backend that
+    /// settles this during setup keeps the default, true.
+    fn tracks(&self, _command: i32) -> bool {
+        true
+    }
 }

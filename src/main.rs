@@ -33,9 +33,11 @@ fn main() -> ExitCode {
 /// Runs the command, cleans up after it, and ends the way it ended. Returns
 /// only when the command could not be started.
 fn supervise(config: Config) -> ExitCode {
-    let system = track::setup();
+    let mut system = track::setup();
     run::install_handlers(config.grace);
-    let end = match run::run(&config.command) {
+    let end = match run::run(&config.command, |command| {
+        track::confirm(&mut system, command)
+    }) {
         Ok(end) => end,
         Err(SpawnError::NotFound(message)) => {
             eprintln!("{message}");

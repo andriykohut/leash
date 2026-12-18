@@ -78,13 +78,14 @@ fn symbol(name: &CStr) -> Option<*mut c_void> {
 /// start, and returns the backend that finds those processes. Must run before
 /// the command starts.
 ///
-/// If `leash` is not responsible for itself yet, re-executes it in place: same
-/// pid, parent, executable and arguments, with `LEASH_REEXEC=1` added to the
-/// environment. On success that does not return, and the new image calls
-/// `setup` again. Prints [`NO_TRACKING_WARNING`] to stderr and returns
-/// [`NoTracking`] when `LEASH_TRACKING` is `off`, when either call is missing,
-/// when the re-exec fails, when a re-executed `leash` is still not
-/// responsible for itself, or when `leash` cannot read its own start time.
+/// First re-executes `leash` in place, responsible for itself: same pid,
+/// parent, executable and arguments, with `LEASH_REEXEC` set to the pid. On
+/// success that does not return; the new image calls `setup` again, finds its
+/// pid in `LEASH_REEXEC` and goes on from there.
+/// Prints [`NO_TRACKING_WARNING`] to stderr and returns [`NoTracking`] when
+/// `LEASH_TRACKING` is `off`, when either call is missing, when the re-exec
+/// fails, when a re-executed `leash` is not responsible for itself, or when
+/// `leash` cannot read its own start time.
 pub fn setup() -> Box<dyn System> {
     let me = process::id() as i32;
     let tracking = take_responsibility(me).and_then(|responsibility| {
@@ -106,32 +107,37 @@ pub fn setup() -> Box<dyn System> {
     }
 }
 
-/// The calls, once `me` is responsible for itself; `None` if it cannot become so.
+/// The calls, once `me` is responsible for itself; `None` if it cannot become
+/// so. Unless `LEASH_REEXEC` holds `me`, re-executes `leash` disclaimed, which
+/// does not return on success.
 fn take_responsibility(me: i32) -> Option<Responsibility> {
     if env::var_os("LEASH_TRACKING").is_some_and(|value| value == "off") {
         return None;
     }
     let responsibility = lookup()?;
-    if responsibility.responsible_for(me) == me {
-        return Some(responsibility);
+    // macOS also reports a process as responsible for itself when the process
+    // recorded as responsible for it has died, so that answer counts only in
+    // the image `leash` re-executed with the disclaim attribute. Not
+    // re-executing again there keeps a disclaim that did not take from looping.
+    if env::var_os("LEASH_REEXEC").is_some_and(|value| value == me.to_string().as_str()) {
+        return (responsibility.responsible_for(me) == me).then_some(responsibility);
     }
-    // This image is the re-exec, and it did not take; another would loop.
-    if env::var_os("LEASH_REEXEC").is_some() {
-        return None;
-    }
-    reexec_disclaimed(&responsibility);
+    reexec_disclaimed(&responsibility, me);
     None
 }
 
 /// Replaces this process image with the same executable and arguments,
-/// responsible for itself. Returns only if that fails.
-fn reexec_disclaimed(responsibility: &Responsibility) {
+/// responsible for itself, with `LEASH_REEXEC` set to `me`, its pid. Returns
+/// only if that fails.
+fn reexec_disclaimed(responsibility: &Responsibility, me: i32) {
     let Ok(exe) = env::current_exe() else {
         return;
     };
     let path = c_string_of(exe.as_os_str());
     let args: Vec<CString> = env::args_os().map(|arg| c_string_of(&arg)).collect();
     let mut vars: Vec<CString> = env::vars_os()
+        // The first of two entries with one name wins, so an inherited one must go.
+        .filter(|(name, _)| name != "LEASH_REEXEC")
         .map(|(name, value)| {
             let mut entry = name;
             entry.push("=");
@@ -139,7 +145,7 @@ fn reexec_disclaimed(responsibility: &Responsibility) {
             c_string_of(&entry)
         })
         .collect();
-    vars.push(c"LEASH_REEXEC=1".to_owned());
+    vars.push(CString::new(format!("LEASH_REEXEC={me}")).expect("a pid holds no NUL"));
     let (argv, envp) = (c_array(&args), c_array(&vars));
 
     let mut attr: posix_spawnattr_t = null_mut();
@@ -224,6 +230,13 @@ impl System for Tracking {
 
     fn is_alive(&self, id: ProcId) -> bool {
         alive(id)
+    }
+
+    fn tracks(&self, command: i32) -> bool {
+        // -1 means the kernel will not say, as for a command that has already
+        // exited or runs setuid; only a different process proves it is lost.
+        let responsible = self.responsibility.responsible_for(command);
+        responsible == self.me.pid || responsible == -1
     }
 }
 
