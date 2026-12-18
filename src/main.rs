@@ -1,18 +1,20 @@
-#[allow(dead_code)]
 mod cleanup;
 mod cli;
-#[allow(dead_code)]
+mod exit;
 mod proc;
-#[allow(dead_code)]
+mod run;
 mod summary;
+mod track;
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
-use cli::{Parsed, USAGE, UsageError};
+use cli::{Config, Parsed, USAGE, UsageError};
+use run::SpawnError;
 
 fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
-        Ok(Parsed::Run(_)) => todo!(),
+        Ok(Parsed::Run(config)) => supervise(config),
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -26,4 +28,35 @@ fn main() -> ExitCode {
             ExitCode::from(125)
         }
     }
+}
+
+/// Runs the command, cleans up after it, and ends the way it ended. Returns
+/// only when the command could not be started.
+fn supervise(config: Config) -> ExitCode {
+    let system = track::setup();
+    run::install_handlers(config.grace);
+    let end = match run::run(&config.command) {
+        Ok(end) => end,
+        Err(SpawnError::NotFound(message)) => {
+            eprintln!("{message}");
+            return ExitCode::from(127);
+        }
+        Err(SpawnError::CannotExecute(message)) => {
+            eprintln!("{message}");
+            return ExitCode::from(126);
+        }
+    };
+
+    let seen = run::interrupts();
+    let report = cleanup::cleanup(&*system, &config.keep, config.grace, &|| {
+        run::interrupts() > seen
+    });
+    if !config.quiet {
+        let mut stderr = io::stderr().lock();
+        for line in summary::lines(&report) {
+            // A closed or broken stderr must not change how `leash` ends.
+            let _ = writeln!(stderr, "{line}");
+        }
+    }
+    exit::finish(end)
 }

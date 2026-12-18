@@ -25,7 +25,6 @@ Options:
 const DEFAULT_GRACE: Duration = Duration::from_secs(5);
 
 /// A validated request to run a command under supervision.
-#[allow(dead_code)]
 pub struct Config {
     /// Substrings of command lines whose processes are spared at cleanup. Never empty strings.
     pub keep: Vec<String>,
@@ -38,7 +37,6 @@ pub struct Config {
 }
 
 pub enum Parsed {
-    #[allow(dead_code)]
     Run(Config),
     Help,
     Version,

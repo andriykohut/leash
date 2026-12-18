@@ -25,10 +25,12 @@ pub struct ProcInfo {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SignalOutcome {
+    #[allow(dead_code)]
     Sent,
     /// The process is missing, a zombie, or another process now holds the pid.
     Gone,
     /// Signalling is not permitted, or the target is pid 0, pid 1 or `leash` itself.
+    #[allow(dead_code)]
     Denied,
 }
 
