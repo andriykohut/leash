@@ -1,4 +1,15 @@
-//! Process inspection and identity-checked signalling on macOS.
+//! Finding a run's processes on macOS through the responsible-process record,
+//! and signalling them safely.
+//!
+//! macOS records for every process which process is "responsible" for it. A
+//! new process inherits its parent's record, and keeps it through a double
+//! fork, a new session and the death of its parent, but only while the
+//! responsible process is alive. So `leash` makes itself responsible for
+//! itself, by re-executing in place with the "disclaim" spawn attribute, and
+//! starts the command with an ordinary spawn: everything the command starts is
+//! then attributed to `leash`, and the run's leftovers are the processes still
+//! attributed to it when the command has ended. The two calls behind this are
+//! undocumented, so they are looked up at run time.
 //!
 //! The kernel recycles pids, so every signal is preceded by a fresh read of the
 //! target's start time; a process is the same one only if pid and start time
@@ -6,13 +17,177 @@
 //! macOS, and it is built from the primitives here: listing pids, describing
 //! one process, and the guarded `kill`.
 
-use std::io;
-use std::mem::{size_of, zeroed};
-use std::ptr::null_mut;
+use std::env;
+use std::ffi::{CStr, CString, OsStr};
+use std::io::{self, Write};
+use std::iter;
+use std::mem::{size_of, transmute, zeroed};
+use std::os::unix::ffi::OsStrExt;
+use std::process;
+use std::ptr::{null, null_mut};
 
-use libc::{c_char, c_int, c_void};
+use libc::{c_char, c_int, c_short, c_void, posix_spawnattr_t};
 
-use crate::proc::{ProcId, ProcInfo, SignalOutcome};
+use super::{NO_TRACKING_WARNING, NoTracking};
+use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
+
+/// The two undocumented libSystem calls behind responsible-process tracking.
+pub(crate) struct Responsibility {
+    /// `responsibility_get_pid_responsible_for_pid`
+    get: unsafe extern "C" fn(libc::pid_t) -> libc::pid_t,
+    /// `responsibility_spawnattrs_setdisclaim`
+    disclaim: unsafe extern "C" fn(*mut libc::posix_spawnattr_t, libc::c_int) -> libc::c_int,
+}
+
+impl Responsibility {
+    /// The pid of the process responsible for `pid`, or -1 when the kernel
+    /// will not say, as for processes of other users.
+    fn responsible_for(&self, pid: i32) -> i32 {
+        // SAFETY: the function takes a pid by value and touches no memory of ours.
+        unsafe { (self.get)(pid) }
+    }
+}
+
+/// Resolves both calls with `dlsym(RTLD_DEFAULT, ..)`; `None` if either is missing.
+pub(crate) fn lookup() -> Option<Responsibility> {
+    let get = symbol(c"responsibility_get_pid_responsible_for_pid")?;
+    let disclaim = symbol(c"responsibility_spawnattrs_setdisclaim")?;
+    // SAFETY: libSystem exports both names as functions with these C signatures.
+    unsafe {
+        Some(Responsibility {
+            get: transmute::<*mut c_void, _>(get),
+            disclaim: transmute::<*mut c_void, _>(disclaim),
+        })
+    }
+}
+
+/// The address of `name` in any loaded image; `None` if no image exports it.
+fn symbol(name: &CStr) -> Option<*mut c_void> {
+    // SAFETY: `name` is NUL-terminated and RTLD_DEFAULT is a valid handle.
+    let address = unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) };
+    (!address.is_null()).then_some(address)
+}
+
+/// Makes `leash` the responsible process for everything the command will
+/// start, and returns the backend that finds those processes.
+///
+/// If `leash` is not responsible for itself yet, re-executes it in place: same
+/// pid, parent, executable and arguments, with `LEASH_REEXEC=1` added to the
+/// environment. On success that does not return, and the new image calls
+/// `setup` again. Prints [`NO_TRACKING_WARNING`] to stderr and returns
+/// [`NoTracking`] when `LEASH_TRACKING` is `off`, when either call is missing,
+/// when the re-exec fails, or when a re-executed `leash` is still not
+/// responsible for itself.
+pub fn setup() -> Box<dyn System> {
+    let me = process::id() as i32;
+    match take_responsibility(me) {
+        Some(responsibility) => Box::new(Tracking { responsibility, me }),
+        None => {
+            // A closed or broken stderr must not keep the command from running.
+            let _ = writeln!(io::stderr(), "{NO_TRACKING_WARNING}");
+            Box::new(NoTracking)
+        }
+    }
+}
+
+/// The calls, once `me` is responsible for itself; `None` if it cannot become so.
+fn take_responsibility(me: i32) -> Option<Responsibility> {
+    if env::var_os("LEASH_TRACKING").is_some_and(|value| value == "off") {
+        return None;
+    }
+    let responsibility = lookup()?;
+    if responsibility.responsible_for(me) == me {
+        return Some(responsibility);
+    }
+    // This image is the re-exec, and it did not take; another would loop.
+    if env::var_os("LEASH_REEXEC").is_some() {
+        return None;
+    }
+    reexec_disclaimed(&responsibility);
+    None
+}
+
+/// Replaces this process image with the same executable and arguments,
+/// responsible for itself. Returns only if that fails.
+fn reexec_disclaimed(responsibility: &Responsibility) {
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let path = c_string_of(exe.as_os_str());
+    let args: Vec<CString> = env::args_os().map(|arg| c_string_of(&arg)).collect();
+    let mut vars: Vec<CString> = env::vars_os()
+        .map(|(name, value)| {
+            let mut entry = name;
+            entry.push("=");
+            entry.push(value);
+            c_string_of(&entry)
+        })
+        .collect();
+    vars.push(c"LEASH_REEXEC=1".to_owned());
+    let (argv, envp) = (c_array(&args), c_array(&vars));
+
+    let mut attr: posix_spawnattr_t = null_mut();
+    // SAFETY: `attr` is initialised before use and destroyed once; `path`,
+    // `argv` and `envp` are NUL-terminated and NULL-terminated as posix_spawn
+    // requires, and outlive the call.
+    unsafe {
+        if libc::posix_spawnattr_init(&mut attr) != 0 {
+            return;
+        }
+        if libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_SETEXEC as c_short) == 0
+            && (responsibility.disclaim)(&mut attr, 1) == 0
+        {
+            libc::posix_spawn(
+                null_mut(),
+                path.as_ptr(),
+                null(),
+                &attr,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            );
+        }
+        libc::posix_spawnattr_destroy(&mut attr);
+    }
+}
+
+/// `text` as a C string. Paths, arguments and environment entries come from
+/// the kernel as C strings, so they hold no NUL.
+fn c_string_of(text: &OsStr) -> CString {
+    CString::new(text.as_bytes()).expect("a string from the kernel holds no NUL")
+}
+
+/// A NULL-terminated array of pointers into `strings`, valid while they live.
+fn c_array(strings: &[CString]) -> Vec<*mut c_char> {
+    strings
+        .iter()
+        .map(|s| s.as_ptr().cast_mut())
+        .chain(iter::once(null_mut()))
+        .collect()
+}
+
+/// The run's processes are the ones whose responsible process is `leash`.
+struct Tracking {
+    responsibility: Responsibility,
+    me: i32,
+}
+
+impl System for Tracking {
+    fn leftovers(&self) -> Vec<ProcInfo> {
+        all_pids()
+            .into_iter()
+            .filter(|&pid| pid != self.me && self.responsibility.responsible_for(pid) == self.me)
+            .filter_map(info)
+            .collect()
+    }
+
+    fn signal(&self, id: ProcId, signal: i32) -> SignalOutcome {
+        send(self.me, id, signal)
+    }
+
+    fn is_alive(&self, id: ProcId) -> bool {
+        alive(id)
+    }
+}
 
 /// Every pid the kernel lists, including pid 0 and processes of other users.
 pub(crate) fn all_pids() -> Vec<i32> {

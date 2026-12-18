@@ -1,0 +1,148 @@
+mod common;
+use common::*;
+
+/// Runs `leash [leash_args] orphaner leave <pidfile> [flags]` and returns the
+/// run with the pidfile the leftover writes.
+fn left(name: &str, leash_args: &[&str], flags: &[&str]) -> (Run, PathBuf) {
+    let f = scratch(name).join("p.pid");
+    let mut a: Vec<&str> = leash_args.to_vec();
+    a.extend([ORPHANER, "leave", f.to_str().unwrap()]);
+    a.extend(flags);
+    (leash(&a), f)
+}
+
+#[test]
+fn kills_orphaned_child() {
+    let (r, f) = left("orphan", &[], &[]);
+    assert!(r.status.success());
+    assert!(gone_within(read_pid(&f), Duration::from_secs(2)));
+}
+
+#[test]
+fn kills_detached() {
+    let (_, f) = left("detached", &[], &["detach"]);
+    assert!(gone_within(read_pid(&f), Duration::from_secs(2)));
+}
+
+#[test]
+fn kills_detached_with_cleared_environment() {
+    let (_, f) = left("cleanenv", &[], &["detach", "clean-env"]);
+    assert!(gone_within(read_pid(&f), Duration::from_secs(2)));
+}
+
+#[test]
+fn says_what_it_killed() {
+    let (r, f) = left("says", &[], &[]);
+    assert_eq!(
+        r.stderr.trim(),
+        format!(
+            "leash: killed 1 leftover process: orphaner ({})",
+            read_pid(&f)
+        )
+    );
+}
+
+#[test]
+fn quiet_says_nothing() {
+    let (r, _) = left("quiet", &["--quiet"], &[]);
+    assert_eq!(r.stderr, "");
+}
+
+#[test]
+fn kills_stubborn_after_grace() {
+    let (r, f) = left("stubborn", &["--grace", "1"], &["ignore-term"]);
+    assert!(r.elapsed >= Duration::from_secs(1) && r.elapsed < Duration::from_secs(4));
+    assert!(!alive(read_pid(&f)));
+}
+
+#[test]
+fn kills_respawned_replacement() {
+    let (r, f) = left("respawn", &[], &["respawn"]);
+    assert!(gone_within(read_pid(&f), Duration::from_secs(2)));
+    assert!(r.stderr.contains("killed 2 leftover processes"));
+}
+
+#[test]
+fn keep_spares_and_reports() {
+    let (r, f) = left("keep", &["--keep", "keep/p.pid"], &[]);
+    let pid = read_pid(&f);
+    assert!(alive(pid));
+    assert_eq!(
+        r.stderr.trim(),
+        format!("leash: kept 1 process (--keep): orphaner ({pid})")
+    );
+    kill_now(pid);
+}
+
+#[test]
+fn bystander_survives() {
+    let b = scratch("bystander").join("b.pid");
+    Command::new(ORPHANER)
+        .args(["leave", b.to_str().unwrap(), "detach"])
+        .status()
+        .unwrap();
+    let by = read_pid(&b);
+    let (_, f) = left("bystander-run", &[], &[]);
+    assert!(!alive(read_pid(&f)));
+    assert!(alive(by));
+    kill_now(by);
+}
+
+#[test]
+fn pipeline_neighbour_survives() {
+    let d = scratch("neighbour");
+    let n = d.join("n.pid");
+    let f = d.join("p.pid");
+    let script = format!(
+        "sleep 30 & echo $! > {}; {LEASH} {ORPHANER} leave {}; wait",
+        n.display(),
+        f.display()
+    );
+    let mut c = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = read_pid(&f);
+    assert!(gone_within(pid, Duration::from_secs(3)));
+    let nb = read_pid(&n);
+    assert!(alive(nb));
+    kill_now(nb);
+    c.wait().unwrap();
+}
+
+#[test]
+fn ctrl_c_cleans_up_and_dies_from_the_interrupt() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let f = scratch("ctrlc").join("p.pid");
+    let script = format!("{ORPHANER} leave {} detach; sleep 60", f.display());
+    let mut cmd = Command::new(LEASH);
+    cmd.args(["/bin/sh", "-c", &script])
+        .process_group(0)
+        .stderr(Stdio::null());
+    // A test runner started in the background hands its children SIGINT
+    // ignored, and `leash` leaves an ignored SIGINT ignored.
+    // SAFETY: the closure runs between fork and exec and only calls signal,
+    // which is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        })
+    };
+    let mut c = cmd.spawn().unwrap();
+    let pid = read_pid(&f);
+    // What a terminal does on Ctrl-C.
+    // SAFETY: kill has no memory-safety preconditions; the negative pid names
+    // the process group that `leash` leads.
+    unsafe { libc::kill(-(c.id() as i32), libc::SIGINT) };
+    assert_eq!(c.wait().unwrap().signal(), Some(libc::SIGINT));
+    assert!(gone_within(pid, Duration::from_secs(2)));
+}
+
+#[test]
+fn nested_leash_leaves_nothing() {
+    let f = scratch("nested").join("p.pid");
+    leash(&[LEASH, ORPHANER, "leave", f.to_str().unwrap(), "detach"]);
+    assert!(gone_within(read_pid(&f), Duration::from_secs(2)));
+}

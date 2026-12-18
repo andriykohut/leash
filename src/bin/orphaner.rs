@@ -8,7 +8,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Command};
@@ -27,6 +27,10 @@ const LEFTOVER: &str = "leftover";
 const LIFETIME: Duration = Duration::from_secs(120);
 
 const POLL: Duration = Duration::from_millis(10);
+
+/// Upper bound on the descriptors [`close_inherited_fds`] closes, for when the
+/// open-file limit is very high or unlimited.
+const MAX_FD: libc::rlim_t = 4096;
 
 /// Set by the SIGTERM handler of a `respawn` leftover.
 static TERMINATED: AtomicBool = AtomicBool::new(false);
@@ -119,6 +123,7 @@ fn leave_flags(flags: &[&str]) -> LeaveFlags {
 /// pid to `pidfile`, then sleeps for [`LIFETIME`]. A `Respawn` leftover that
 /// receives SIGTERM starts a replacement instead and exits.
 fn stay(pidfile: &Path, on_term: OnTerm) -> ! {
+    close_inherited_fds(&[]);
     silence_stdio();
     match on_term {
         OnTerm::Die => set_disposition(SIGTERM, SIG_DFL),
@@ -148,6 +153,7 @@ extern "C" fn on_sigterm(_: c_int) {
 fn respawn(pidfile: &Path) -> ! {
     let child = fork();
     if child == 0 {
+        close_inherited_fds(&[]);
         set_disposition(SIGTERM, SIG_DFL);
         write_pid(pidfile);
         thread::sleep(LIFETIME);
@@ -168,6 +174,7 @@ fn leave_exec(pidfile: &Path, program: &str, args: &[&str]) -> ! {
     let (mut reader, writer) = io::pipe().unwrap();
     if fork() == 0 {
         drop(reader);
+        close_inherited_fds(&[writer.as_raw_fd()]);
         detach();
         // A close-on-exec copy, so a failed exec can still be reported once
         // stderr points at /dev/null.
@@ -216,6 +223,29 @@ fn silence_stdio() {
     for fd in 0..=2 {
         // SAFETY: both descriptors are open; dup2 only replaces the standard one.
         unsafe { libc::dup2(null.as_raw_fd(), fd) };
+    }
+}
+
+/// Closes every descriptor above 2 except those in `keep`, up to the soft
+/// open-file limit or [`MAX_FD`], whichever is lower.
+///
+/// The standard library on macOS creates a pipe and then marks it
+/// close-on-exec, so a test spawning a process in that gap leaks the pipe into
+/// it, and from there into every leftover. A test reading `leash`'s output
+/// through that pipe would wait until the leftover holding it exits.
+fn close_inherited_fds(keep: &[RawFd]) {
+    let mut limit = libc::rlimit {
+        rlim_cur: MAX_FD,
+        rlim_max: MAX_FD,
+    };
+    // SAFETY: `limit` is valid for getrlimit to write to.
+    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    for fd in 3..limit.rlim_cur.min(MAX_FD) as RawFd {
+        if !keep.contains(&fd) {
+            // SAFETY: every descriptor above 2 that a Rust object in this
+            // process owns is in `keep`, so none is closed under its owner.
+            unsafe { libc::close(fd) };
+        }
     }
 }
 
