@@ -145,8 +145,18 @@ fn process_started_before_an_exec_of_leash_survives() {
 #[test]
 fn ctrl_c_cleans_up_and_dies_from_the_interrupt() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    let f = scratch("ctrlc").join("p.pid");
-    let script = format!("{ORPHANER} leave {} detach; sleep 60", f.display());
+    let dir = scratch("ctrlc");
+    let f = dir.join("p.pid");
+    let ready = dir.join("sh.pid");
+    // The interrupt must not reach the shell while it waits for the fixture to
+    // exit: bash then sees a child that exited normally, assumes the child
+    // handled the interrupt, and runs on. So the shell reports, with builtins
+    // only, that it is done waiting, and becomes the sleep.
+    let script = format!(
+        "{ORPHANER} leave {} detach; echo $$ > {}; exec sleep 60",
+        f.display(),
+        ready.display()
+    );
     let mut cmd = Command::new(LEASH);
     cmd.args(["/bin/sh", "-c", &script])
         .process_group(0)
@@ -163,6 +173,7 @@ fn ctrl_c_cleans_up_and_dies_from_the_interrupt() {
     };
     let mut c = cmd.spawn().unwrap();
     let pid = read_pid(&f);
+    read_pid(&ready);
     // What a terminal does on Ctrl-C.
     // SAFETY: kill has no memory-safety preconditions; the negative pid names
     // the process group that `leash` leads.

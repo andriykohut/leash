@@ -57,12 +57,17 @@ pub fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// The pid in `file`, waiting up to 5 seconds for the file to appear. Panics if it does not.
+/// The pid in `file`, waiting up to 5 seconds for the file to hold one. Panics
+/// if it does not.
 pub fn read_pid(file: &Path) -> i32 {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(text) = fs::read_to_string(file) {
-            return text.trim().parse().unwrap();
+        // A shell's `echo $$ > file` creates the file before writing the pid.
+        if let Some(pid) = fs::read_to_string(file)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+        {
+            return pid;
         }
         assert!(Instant::now() < deadline, "no pid in {}", file.display());
         thread::sleep(POLL);
