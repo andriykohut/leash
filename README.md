@@ -117,6 +117,13 @@ session. When the command ends, the leftovers are the descendants of `leash`,
 read from `/proc`. `leash` reaps the orphans it adopts so they do not pile up
 as zombies.
 
+A program that ends with `exec leash ...`, such as a wrapper script, hands
+`leash` its pid, and with it the processes that program already started (on
+macOS only if that program is responsible for itself, as a launchd job is).
+`leash` records them before it starts the command and leaves them alone,
+together with the processes they start, as long as those stay attached to
+them.
+
 On both platforms `leash` reads a process's start time right before it sends a
 signal and skips the process if the time changed, so a reused pid is skipped.
 The check and the signal are two separate steps. In theory the process could
@@ -130,6 +137,10 @@ would get the signal. `leash` never signals pid 0, pid 1 or itself.
   `systemd-run` and Docker containers.
 - If `leash` itself is killed with `kill -9`, it cannot clean up. On macOS the
   attribution is lost when `leash` dies.
+- A process that `leash` leaves alone because it was there before the command
+  (see How it works) may start another one during the run. If that new
+  process is cut off from it before the command ends, because its parent
+  exits or it detaches, `leash` takes it for part of the run and kills it.
 - A `leash` inside another `leash` cleans up its own run. The two platforms
   differ when the inner one does not finish its job:
   - macOS: if the inner `leash` is killed with `kill -9`, the outer one does

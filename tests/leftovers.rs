@@ -118,6 +118,31 @@ fn pipeline_neighbour_survives() {
 }
 
 #[test]
+fn process_started_before_an_exec_of_leash_survives() {
+    let d = scratch("before-exec");
+    let n = d.join("n.pid");
+    let f = d.join("p.pid");
+    let script = format!(
+        "sleep 30 & echo $! > {}; exec {LEASH} {ORPHANER} leave {}",
+        n.display(),
+        f.display()
+    );
+    let status = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    let nb = read_pid(&n);
+    let neighbour_alive = alive(nb);
+    kill_now(nb);
+    assert!(status.success());
+    assert!(gone_within(read_pid(&f), Duration::from_secs(2)));
+    assert!(neighbour_alive);
+}
+
+#[test]
 fn ctrl_c_cleans_up_and_dies_from_the_interrupt() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     let f = scratch("ctrlc").join("p.pid");

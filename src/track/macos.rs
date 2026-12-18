@@ -11,6 +11,12 @@
 //! attributed to it when the command has ended. The two calls behind this are
 //! undocumented, so they are looked up at run time.
 //!
+//! A program that is responsible for itself, as a launchd job is, and execs
+//! `leash` hands it its pid, and with it the attribution of what that program
+//! already started. Those processes, and what descends from them, are not
+//! part of the run, so `leash` records them before the command starts and
+//! leaves them out.
+//!
 //! The kernel recycles pids, so every signal is preceded by a fresh read of the
 //! target's start time; a process is the same one only if pid and start time
 //! both match. [`send`] is the single path by which `leash` signals anything on
@@ -69,7 +75,8 @@ fn symbol(name: &CStr) -> Option<*mut c_void> {
 }
 
 /// Makes `leash` the responsible process for everything the command will
-/// start, and returns the backend that finds those processes.
+/// start, and returns the backend that finds those processes. Must run before
+/// the command starts.
 ///
 /// If `leash` is not responsible for itself yet, re-executes it in place: same
 /// pid, parent, executable and arguments, with `LEASH_REEXEC=1` added to the
@@ -81,10 +88,13 @@ fn symbol(name: &CStr) -> Option<*mut c_void> {
 pub fn setup() -> Box<dyn System> {
     let me = process::id() as i32;
     let tracking = take_responsibility(me).and_then(|responsibility| {
-        Some(Tracking {
+        let mut tracking = Tracking {
             responsibility,
             me: info(me)?.id,
-        })
+            before: Vec::new(),
+        };
+        tracking.before = tracking.leftovers().iter().map(|p| p.id).collect();
+        Some(tracking)
     });
     match tracking {
         Some(tracking) => Box::new(tracking),
@@ -171,11 +181,14 @@ fn c_array(strings: &[CString]) -> Vec<*mut c_char> {
         .collect()
 }
 
-/// The run's processes are the ones that [`belongs_to_run`] accepts.
+/// The run's processes are the ones that [`belongs_to_run`] accepts, apart
+/// from those [`from_before`] finds.
 struct Tracking {
     responsibility: Responsibility,
     /// `leash` itself.
     me: ProcId,
+    /// The processes attributed to `leash` before the command started.
+    before: Vec<ProcId>,
 }
 
 impl System for Tracking {
@@ -183,11 +196,20 @@ impl System for Tracking {
         all_pids()
             .into_iter()
             .filter_map(|pid| {
+                let bsd = bsd_info(pid)?;
                 let id = ProcId {
                     pid,
-                    start: start_token(&bsd_info(pid)?),
+                    start: start_token(&bsd),
                 };
-                if !belongs_to_run(self.me, id, |pid| self.responsibility.responsible_for(pid)) {
+                if !belongs_to_run(self.me, id, |pid| self.responsibility.responsible_for(pid))
+                    || from_before(
+                        self.me.pid,
+                        &self.before,
+                        id,
+                        bsd.pbi_ppid as i32,
+                        id_and_parent,
+                    )
+                {
                     return None;
                 }
                 // A different start token means the pid was reused since `id` was read.
@@ -213,6 +235,45 @@ fn belongs_to_run(me: ProcId, id: ProcId, responsible_for: impl FnOnce(i32) -> i
     // of `leash`'s pid could read as attributed to `leash`; nothing that
     // started before `leash` can be part of its run.
     id.pid != me.pid && id.start >= me.start && responsible_for(id.pid) == me.pid
+}
+
+/// Whether the process `id`, whose parent is `ppid`, is one of `before` or
+/// descends from one of them. The parent chain is followed while
+/// `id_and_parent` describes each parent as (id, parent pid), and ends at
+/// `leash` (`me`), at pid 1, or at a parent it returns `None` for.
+fn from_before(
+    me: i32,
+    before: &[ProcId],
+    id: ProcId,
+    ppid: i32,
+    id_and_parent: impl Fn(i32) -> Option<(ProcId, i32)>,
+) -> bool {
+    if before.is_empty() {
+        return false;
+    }
+    let (mut id, mut ppid) = (id, ppid);
+    loop {
+        if before.contains(&id) {
+            return true;
+        }
+        if ppid <= 1 || ppid == me {
+            return false;
+        }
+        let Some(parent) = id_and_parent(ppid) else {
+            return false;
+        };
+        (id, ppid) = parent;
+    }
+}
+
+/// The id and parent pid of `pid`; `None` if it is missing or a zombie.
+fn id_and_parent(pid: i32) -> Option<(ProcId, i32)> {
+    let bsd = bsd_info(pid)?;
+    let id = ProcId {
+        pid,
+        start: start_token(&bsd),
+    };
+    Some((id, bsd.pbi_ppid as i32))
 }
 
 /// Every pid the kernel lists, including pid 0 and processes of other users.
@@ -479,5 +540,62 @@ mod tests {
             start: 5_001,
         };
         assert!(!belongs_to_run(LEASH, id, |_| 300));
+    }
+
+    const EARLIER: ProcId = ProcId {
+        pid: 300,
+        start: 5_100,
+    };
+
+    /// [`from_before`] for [`LEASH`] with [`EARLIER`] recorded, over the
+    /// processes in `procs`, given as (id, parent pid).
+    fn left_out(id: ProcId, ppid: i32, procs: &[(ProcId, i32)]) -> bool {
+        let id_and_parent = |pid| procs.iter().copied().find(|(p, _)| p.pid == pid);
+        from_before(LEASH.pid, &[EARLIER], id, ppid, id_and_parent)
+    }
+
+    #[test]
+    fn a_process_from_before_the_command_and_its_descendants_are_left_out() {
+        let child = ProcId {
+            pid: 301,
+            start: 5_200,
+        };
+        let grandchild = ProcId {
+            pid: 302,
+            start: 5_300,
+        };
+        let procs = [(EARLIER, LEASH.pid), (child, EARLIER.pid)];
+        assert!(left_out(EARLIER, LEASH.pid, &procs));
+        assert!(left_out(grandchild, child.pid, &procs));
+    }
+
+    #[test]
+    fn a_process_of_the_command_is_not_left_out() {
+        let command = ProcId {
+            pid: 400,
+            start: 5_400,
+        };
+        let child = ProcId {
+            pid: 401,
+            start: 5_500,
+        };
+        let procs = [(EARLIER, LEASH.pid), (command, LEASH.pid)];
+        assert!(!left_out(child, command.pid, &procs));
+        assert!(!left_out(child, 1, &procs));
+    }
+
+    #[test]
+    fn a_process_under_a_reused_pid_of_one_from_before_is_not_left_out() {
+        let reused = ProcId {
+            pid: EARLIER.pid,
+            start: 6_000,
+        };
+        let child = ProcId {
+            pid: 401,
+            start: 6_100,
+        };
+        let procs = [(reused, LEASH.pid)];
+        assert!(!left_out(reused, LEASH.pid, &procs));
+        assert!(!left_out(child, reused.pid, &procs));
     }
 }

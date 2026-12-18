@@ -9,6 +9,11 @@
 //! reaps those that have ended before it reads the tree; otherwise they would
 //! stay zombies.
 //!
+//! A program that execs `leash` hands it its pid, and with it the children
+//! that program already had. Those, and what descends from them, are not part
+//! of the run, so `leash` records them before the command starts and leaves
+//! them out of the tree.
+//!
 //! A process is identified across pid reuse by its pid and the `starttime`
 //! field of `/proc/<pid>/stat`.
 
@@ -23,7 +28,8 @@ use super::{NO_TRACKING_WARNING, NoTracking, send_checked};
 use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
 
 /// Makes `leash` a child subreaper and returns the backend that finds its
-/// descendants.
+/// descendants, apart from those it already has. Must run before the command
+/// starts.
 ///
 /// Prints [`NO_TRACKING_WARNING`] to stderr and returns [`NoTracking`] when
 /// `LEASH_TRACKING` is `off` or the kernel refuses.
@@ -34,8 +40,10 @@ pub fn setup() -> Box<dyn System> {
         let _ = writeln!(io::stderr(), "{NO_TRACKING_WARNING}");
         return Box::new(NoTracking);
     }
+    let me = process::id() as i32;
     Box::new(Subreaper {
-        me: process::id() as i32,
+        me,
+        before: descendants(me, all_stats()).map(|s| id_of(&s)).collect(),
     })
 }
 
@@ -45,21 +53,24 @@ fn become_subreaper() -> bool {
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, on) == 0 }
 }
 
-/// The run's processes are the descendants of `leash`.
+/// The run's processes are the descendants of `leash` that are not reached
+/// only through `before`.
 struct Subreaper {
     /// `leash`'s own pid.
     me: i32,
+    /// The descendants `leash` had before the command started.
+    before: Vec<ProcId>,
 }
 
 impl System for Subreaper {
     fn leftovers(&self) -> Vec<ProcInfo> {
         reap_ended_children();
-        let stats: Vec<Stat> = all_pids().filter_map(stat).collect();
-        let parents: Vec<(i32, i32)> = stats.iter().map(|s| (s.pid, s.ppid)).collect();
-        let ours = procfs::descendants(self.me, &parents);
-        stats
+        let stats = all_stats()
             .into_iter()
-            .filter(|s| ours.contains(&s.pid) && !zombie(s))
+            .filter(|s| !self.before.contains(&id_of(s)))
+            .collect();
+        descendants(self.me, stats)
+            .filter(|s| !zombie(s))
             .map(describe)
             .collect()
     }
@@ -79,6 +90,18 @@ impl System for Subreaper {
 fn reap_ended_children() {
     // SAFETY: a null status pointer tells waitpid not to store the status.
     while unsafe { libc::waitpid(-1, ptr::null_mut(), libc::WNOHANG) } > 0 {}
+}
+
+/// The entries of `stats` whose parent chain within `stats` reaches `root`.
+fn descendants(root: i32, stats: Vec<Stat>) -> impl Iterator<Item = Stat> {
+    let parents: Vec<(i32, i32)> = stats.iter().map(|s| (s.pid, s.ppid)).collect();
+    let ours = procfs::descendants(root, &parents);
+    stats.into_iter().filter(move |s| ours.contains(&s.pid))
+}
+
+/// The `/proc/<pid>/stat` of every listed process that is still there.
+fn all_stats() -> Vec<Stat> {
+    all_pids().filter_map(stat).collect()
 }
 
 /// Every pid listed under `/proc`; none if `/proc` cannot be read.
@@ -125,12 +148,16 @@ fn describe(stat: Stat) -> ProcInfo {
         text
     };
     ProcInfo {
-        id: ProcId {
-            pid: stat.pid,
-            start: stat.starttime,
-        },
+        id: id_of(&stat),
         ppid: stat.ppid,
         name: stat.comm,
         cmdline,
+    }
+}
+
+fn id_of(stat: &Stat) -> ProcId {
+    ProcId {
+        pid: stat.pid,
+        start: stat.starttime,
     }
 }
