@@ -1,0 +1,376 @@
+//! The terminate-wait-kill loop that ends a run's leftover processes.
+//!
+//! The loop works over [`System`], so it holds no platform code. A process can
+//! start new ones while it is being shut down, so collection and killing repeat
+//! for a bounded number of rounds.
+
+use std::collections::HashSet;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use libc::{SIGKILL, SIGTERM};
+
+use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
+
+/// Upper bound on collect-and-kill rounds, so a process that keeps spawning
+/// replacements cannot hold `leash` forever.
+pub const MAX_ROUNDS: usize = 5;
+
+/// How long a process gets to die after SIGKILL before the next round retries it.
+const KILL_WAIT: Duration = Duration::from_secs(1);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+pub struct Report {
+    /// Processes that were signalled and are gone, or that exited before they could be.
+    pub killed: Vec<ProcInfo>,
+    /// Processes spared by `--keep`, as of the final collection.
+    pub kept: Vec<ProcInfo>,
+    /// Processes that could not be signalled, or that survived every round. Each appears once.
+    pub stuck: Vec<ProcInfo>,
+}
+
+/// Terminates every leftover that `keep` does not spare and reports what became of each.
+///
+/// Each round sends SIGTERM, waits up to `grace`, then sends SIGKILL to the
+/// survivors and waits up to one second. At most [`MAX_ROUNDS`] rounds run; a
+/// process still listed afterwards is reported as stuck. A process that refuses
+/// a signal is reported as stuck at once and not waited for. `hurry` returns
+/// true once the user has interrupted again; the grace wait is then skipped.
+pub fn cleanup(
+    sys: &dyn System,
+    keep: &[String],
+    grace: Duration,
+    hurry: &dyn Fn() -> bool,
+) -> Report {
+    let mut killed = Vec::new();
+    let mut stuck: Vec<ProcInfo> = Vec::new();
+
+    for _ in 0..MAX_ROUNDS {
+        let all = sys.leftovers();
+        let spared = kept_ids(&all, keep);
+        let targets: Vec<ProcInfo> = all
+            .into_iter()
+            .filter(|p| !spared.contains(&p.id) && !stuck.iter().any(|s| s.id == p.id))
+            .collect();
+        if targets.is_empty() {
+            break;
+        }
+
+        let terminated = signal_all(sys, targets, SIGTERM, &mut killed, &mut stuck);
+        wait_until_gone(sys, &terminated, grace, hurry);
+        let (dead, alive) = terminated.into_iter().partition(|p| !sys.is_alive(p.id));
+        killed.extend(dead);
+
+        let sent_kill = signal_all(sys, alive, SIGKILL, &mut killed, &mut stuck);
+        wait_until_gone(sys, &sent_kill, KILL_WAIT, &|| false);
+        killed.extend(sent_kill.into_iter().filter(|p| !sys.is_alive(p.id)));
+    }
+
+    let all = sys.leftovers();
+    let spared = kept_ids(&all, keep);
+    let mut kept = Vec::new();
+    for p in all {
+        if spared.contains(&p.id) {
+            kept.push(p);
+        } else if !killed.iter().any(|k| k.id == p.id) && !stuck.iter().any(|s| s.id == p.id) {
+            stuck.push(p);
+        }
+    }
+    Report {
+        killed,
+        kept,
+        stuck,
+    }
+}
+
+/// Ids spared by `--keep`: every process whose command line contains a pattern,
+/// plus every process in `all` whose parent chain within `all` reaches one.
+pub fn kept_ids(all: &[ProcInfo], patterns: &[String]) -> HashSet<ProcId> {
+    let mut kept: HashSet<ProcId> = all
+        .iter()
+        .filter(|p| {
+            patterns
+                .iter()
+                .any(|pattern| p.cmdline.contains(pattern.as_str()))
+        })
+        .map(|p| p.id)
+        .collect();
+    loop {
+        let before = kept.len();
+        let kept_pids: HashSet<i32> = all
+            .iter()
+            .filter(|p| kept.contains(&p.id))
+            .map(|p| p.id.pid)
+            .collect();
+        kept.extend(
+            all.iter()
+                .filter(|p| kept_pids.contains(&p.ppid))
+                .map(|p| p.id),
+        );
+        if kept.len() == before {
+            return kept;
+        }
+    }
+}
+
+/// Sends `signal` to each process. Returns those it reached; a process that was
+/// already gone is recorded in `killed` and one that refused in `stuck`.
+fn signal_all(
+    sys: &dyn System,
+    procs: Vec<ProcInfo>,
+    signal: i32,
+    killed: &mut Vec<ProcInfo>,
+    stuck: &mut Vec<ProcInfo>,
+) -> Vec<ProcInfo> {
+    let mut sent = Vec::new();
+    for p in procs {
+        match sys.signal(p.id, signal) {
+            SignalOutcome::Sent => sent.push(p),
+            SignalOutcome::Gone => killed.push(p),
+            SignalOutcome::Denied => stuck.push(p),
+        }
+    }
+    sent
+}
+
+/// Polls until none of `procs` is alive, `limit` has passed, or `hurry` returns true.
+fn wait_until_gone(
+    sys: &dyn System,
+    procs: &[ProcInfo],
+    limit: Duration,
+    hurry: &dyn Fn() -> bool,
+) {
+    let deadline = Instant::now() + limit;
+    while procs.iter().any(|p| sys.is_alive(p.id)) && !hurry() && Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+    use Behavior::*;
+
+    const NEVER: &dyn Fn() -> bool = &|| false;
+
+    /// How a fake process reacts to signals.
+    #[derive(Clone, Copy)]
+    enum Behavior {
+        DiesOnTerm,
+        /// Ignores SIGTERM.
+        DiesOnKill,
+        /// Stays alive and listed; every signal is refused.
+        Denied,
+        /// Listed by the first `leftovers` call only, and gone from then on.
+        AlreadyGone,
+        /// Dies on any signal, then starts a replacement that respawns one
+        /// time fewer; `Respawns(0)` just dies.
+        Respawns(u32),
+    }
+
+    struct FakeProc {
+        info: ProcInfo,
+        behavior: Behavior,
+        alive: bool,
+    }
+
+    impl FakeProc {
+        fn new(info: ProcInfo, behavior: Behavior) -> FakeProc {
+            FakeProc {
+                info,
+                behavior,
+                alive: true,
+            }
+        }
+    }
+
+    struct Fake {
+        procs: RefCell<Vec<FakeProc>>,
+        sent: RefCell<Vec<(i32, i32)>>,
+    }
+
+    impl Fake {
+        fn new(procs: Vec<(ProcInfo, Behavior)>) -> Fake {
+            Fake {
+                procs: RefCell::new(
+                    procs
+                        .into_iter()
+                        .map(|(info, behavior)| FakeProc::new(info, behavior))
+                        .collect(),
+                ),
+                sent: RefCell::new(Vec::new()),
+            }
+        }
+
+        /// The `(pid, signal)` pairs that were delivered, in order.
+        fn signals_sent(&self) -> Vec<(i32, i32)> {
+            self.sent.borrow().clone()
+        }
+    }
+
+    impl System for Fake {
+        fn leftovers(&self) -> Vec<ProcInfo> {
+            let mut procs = self.procs.borrow_mut();
+            let listed = procs
+                .iter()
+                .filter(|p| p.alive)
+                .map(|p| p.info.clone())
+                .collect();
+            for p in procs.iter_mut() {
+                if matches!(p.behavior, AlreadyGone) {
+                    p.alive = false;
+                }
+            }
+            listed
+        }
+
+        fn signal(&self, id: ProcId, signal: i32) -> SignalOutcome {
+            let mut procs = self.procs.borrow_mut();
+            let Some(target) = procs.iter_mut().find(|p| p.alive && p.info.id == id) else {
+                return SignalOutcome::Gone;
+            };
+            let dies = match target.behavior {
+                Denied => return SignalOutcome::Denied,
+                DiesOnKill => signal == SIGKILL,
+                DiesOnTerm | AlreadyGone | Respawns(_) => true,
+            };
+            self.sent.borrow_mut().push((id.pid, signal));
+            if dies {
+                target.alive = false;
+                let (behavior, cmdline) = (target.behavior, target.info.cmdline.clone());
+                if let Respawns(n) = behavior
+                    && n > 0
+                {
+                    let pid = procs.iter().map(|p| p.info.id.pid).max().unwrap() + 1;
+                    procs.push(FakeProc::new(proc(pid, 1, &cmdline), Respawns(n - 1)));
+                }
+            }
+            SignalOutcome::Sent
+        }
+
+        fn is_alive(&self, id: ProcId) -> bool {
+            self.procs
+                .borrow()
+                .iter()
+                .any(|p| p.alive && p.info.id == id)
+        }
+    }
+
+    fn proc(pid: i32, ppid: i32, cmdline: &str) -> ProcInfo {
+        ProcInfo {
+            id: ProcId { pid, start: 1 },
+            ppid,
+            name: cmdline
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string(),
+            cmdline: cmdline.to_string(),
+        }
+    }
+
+    fn pids(v: &[ProcInfo]) -> Vec<i32> {
+        let mut p: Vec<_> = v.iter().map(|x| x.id.pid).collect();
+        p.sort();
+        p
+    }
+
+    #[test]
+    fn kills_everything_listed() {
+        let f = Fake::new(vec![
+            (proc(10, 1, "node a"), DiesOnTerm),
+            (proc(11, 10, "sleep 9"), DiesOnTerm),
+        ]);
+        let r = cleanup(&f, &[], Duration::from_secs(5), NEVER);
+        assert_eq!(pids(&r.killed), [10, 11]);
+        assert!(r.kept.is_empty() && r.stuck.is_empty());
+        assert_eq!(f.signals_sent(), [(10, SIGTERM), (11, SIGTERM)]);
+    }
+
+    #[test]
+    fn escalates_to_kill_after_grace() {
+        let f = Fake::new(vec![(proc(10, 1, "stubborn"), DiesOnKill)]);
+        let t = Instant::now();
+        let r = cleanup(&f, &[], Duration::from_millis(200), NEVER);
+        assert!(t.elapsed() >= Duration::from_millis(200));
+        assert_eq!(pids(&r.killed), [10]);
+        assert_eq!(f.signals_sent(), [(10, SIGTERM), (10, SIGKILL)]);
+    }
+
+    #[test]
+    fn zero_grace_kills_at_once() {
+        let f = Fake::new(vec![(proc(10, 1, "stubborn"), DiesOnKill)]);
+        let t = Instant::now();
+        cleanup(&f, &[], Duration::ZERO, NEVER);
+        assert!(t.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn hurry_skips_the_grace_wait() {
+        let f = Fake::new(vec![(proc(10, 1, "stubborn"), DiesOnKill)]);
+        let t = Instant::now();
+        cleanup(&f, &[], Duration::from_secs(30), &|| true);
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn follows_respawns_until_none_are_left() {
+        let f = Fake::new(vec![(proc(10, 1, "phoenix"), Respawns(2))]);
+        let r = cleanup(&f, &[], Duration::from_secs(1), NEVER);
+        assert_eq!(r.killed.len(), 3);
+        assert!(r.stuck.is_empty());
+    }
+
+    #[test]
+    fn gives_up_after_max_rounds() {
+        let f = Fake::new(vec![(proc(10, 1, "hydra"), Respawns(100))]);
+        let r = cleanup(&f, &[], Duration::ZERO, NEVER);
+        assert_eq!(r.killed.len(), MAX_ROUNDS);
+        assert_eq!(r.stuck.len(), 1);
+    }
+
+    #[test]
+    fn gone_before_signalling_counts_as_cleaned() {
+        let f = Fake::new(vec![(proc(10, 1, "quick"), AlreadyGone)]);
+        let r = cleanup(&f, &[], Duration::from_secs(5), NEVER);
+        assert_eq!(pids(&r.killed), [10]);
+        assert!(r.stuck.is_empty());
+    }
+
+    #[test]
+    fn denied_is_reported_without_waiting() {
+        let f = Fake::new(vec![(proc(10, 1, "rootthing"), Denied)]);
+        let t = Instant::now();
+        let r = cleanup(&f, &[], Duration::from_secs(30), NEVER);
+        assert!(t.elapsed() < Duration::from_secs(2));
+        assert_eq!(pids(&r.stuck), [10]);
+        assert!(r.killed.is_empty());
+    }
+
+    #[test]
+    fn keep_spares_match_and_attached_descendants() {
+        let f = Fake::new(vec![
+            (proc(10, 1, "java GradleDaemon"), DiesOnTerm),
+            (proc(11, 10, "java worker"), DiesOnTerm),
+            (proc(12, 1, "node srv"), DiesOnTerm),
+        ]);
+        let r = cleanup(&f, &["GradleDaemon".into()], Duration::from_secs(1), NEVER);
+        assert_eq!(pids(&r.kept), [10, 11]);
+        assert_eq!(pids(&r.killed), [12]);
+    }
+
+    #[test]
+    fn kept_ids_does_not_spare_unrelated_or_parents() {
+        let all = [
+            proc(10, 1, "sh"),
+            proc(11, 10, "java GradleDaemon"),
+            proc(12, 10, "node"),
+        ];
+        let k = kept_ids(&all, &["GradleDaemon".into()]);
+        assert_eq!(k.len(), 1);
+        assert!(k.contains(&all[1].id));
+    }
+}
