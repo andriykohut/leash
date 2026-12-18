@@ -234,7 +234,8 @@ impl System for Tracking {
 
     fn tracks(&self, command: i32) -> bool {
         // -1 means the kernel will not say, as for a command that has already
-        // exited or runs setuid; only a different process proves it is lost.
+        // exited or runs setuid; only another pid shows that the command is
+        // not attributed to `leash`.
         let responsible = self.responsibility.responsible_for(command);
         responsible == self.me.pid || responsible == -1
     }
@@ -244,9 +245,7 @@ impl System for Tracking {
 /// itself is not. `responsible_for` gives a process's responsible pid; it is
 /// called only for a process that did not start before `leash`.
 fn belongs_to_run(me: ProcId, id: ProcId, responsible_for: impl FnOnce(i32) -> i32) -> bool {
-    // The record may name a bare pid, so a process left by an earlier holder
-    // of `leash`'s pid could read as attributed to `leash`; nothing that
-    // started before `leash` can be part of its run.
+    // A process that started before `leash` cannot be part of its run.
     id.pid != me.pid && id.start >= me.start && responsible_for(id.pid) == me.pid
 }
 
