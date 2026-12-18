@@ -240,7 +240,9 @@ A process `leash` cannot see (see Known gaps) never gets a line.
 - Linux in the `rust:1` Docker image (Debian), as root, with `tini` as pid 1.
 - Ubuntu 26.04 (Linux 7.0, x86_64) on a server, under systemd, as an
   unprivileged user.
+- On every push, in GitHub Actions: macOS 26.7 on Apple Silicon and
+  Ubuntu 26.04 on x86_64.
 
-Not tested: other macOS versions. The macOS calls
-are undocumented and may differ on other versions; where they are missing,
-`leash` warns and cleans up nothing.
+Not tested: macOS before 26. The macOS calls are undocumented and may differ
+on other versions; where they are missing, `leash` warns and cleans up
+nothing.
