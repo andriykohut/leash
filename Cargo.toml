@@ -2,6 +2,9 @@
 name = "leash"
 version = "0.1.0"
 edition = "2024"
+description = "Run a command and kill every process it started when it ends"
+license = "MIT"
+repository = "https://github.com/andriykohut/leash"
 default-run = "leash"
 
 [dependencies]
