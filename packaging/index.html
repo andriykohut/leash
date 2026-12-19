@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>leash packages</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    pre { background: #f4f4f5; padding: 0.75rem 1rem; overflow-x: auto; border-radius: 6px; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+  <h1>leash packages</h1>
+  <p>APT and RPM package repositories for <a href="https://github.com/andriykohut/leash">leash</a>.</p>
+
+  <h2>Homebrew (macOS Apple Silicon and Linux)</h2>
+  <pre><code>brew install andriykohut/tap/leash</code></pre>
+
+  <h2>Debian and Ubuntu (APT)</h2>
+  <pre><code>sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/leash.gpg https://andriykohut.github.io/leash/leash.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/leash.gpg] https://andriykohut.github.io/leash/deb stable main' | sudo tee /etc/apt/sources.list.d/leash.list
+sudo apt update
+sudo apt install leash</code></pre>
+
+  <h2>Fedora, RHEL, Alma, and Rocky (RPM)</h2>
+  <pre><code>sudo curl -fsSLo /etc/yum.repos.d/leash.repo https://andriykohut.github.io/leash/leash.repo
+sudo dnf install leash</code></pre>
+
+  <h2>Repository files</h2>
+  <ul>
+    <li><a href="leash.asc">leash.asc</a> (ASCII-armored GPG public key)</li>
+    <li><a href="leash.gpg">leash.gpg</a> (binary GPG keyring for APT)</li>
+    <li><a href="leash.repo">leash.repo</a> (DNF/YUM repo file)</li>
+  </ul>
+</body>
+</html>

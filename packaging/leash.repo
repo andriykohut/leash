@@ -1,0 +1,7 @@
+[leash]
+name=leash
+baseurl=https://andriykohut.github.io/leash/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://andriykohut.github.io/leash/leash.asc
