@@ -26,11 +26,42 @@ Windows is not supported.
 
 ## Install
 
-Each [release](https://github.com/andriykohut/leash/releases) has prebuilt
-binaries for macOS on Apple Silicon and for Linux on x86_64 and arm64 (static,
-so they run on any distribution). Unpack one and put `leash` on your `PATH`.
-On macOS, a file downloaded with a browser is quarantined and will not run;
-`xattr -d com.apple.quarantine leash` clears that.
+With Homebrew (macOS on Apple Silicon and Linux):
+
+```
+brew install andriykohut/tap/leash
+```
+
+On Debian and Ubuntu, add the apt repository:
+
+```
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSLo /etc/apt/keyrings/leash.gpg https://andriykohut.github.io/leash/leash.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/leash.gpg] https://andriykohut.github.io/leash/deb stable main' | sudo tee /etc/apt/sources.list.d/leash.list
+sudo apt update
+sudo apt install leash
+```
+
+On Fedora, RHEL, Alma and Rocky, add the dnf repository:
+
+```
+sudo curl -fsSLo /etc/yum.repos.d/leash.repo https://andriykohut.github.io/leash/leash.repo
+sudo dnf install leash
+```
+
+`dnf` asks you to accept the signing key. Its fingerprint is:
+
+```
+1D1C CB22 C6C7 F1A8 B354  A717 E95F 1C1E 9DE9 3304
+```
+
+New versions then arrive with `brew upgrade`, `apt upgrade` and `dnf upgrade`.
+
+Each [release](https://github.com/andriykohut/leash/releases) also has prebuilt
+tarballs, `.deb` and `.rpm` packages for macOS on Apple Silicon and for Linux on
+x86_64 and arm64 (static, so they run on any distribution). Unpack a tarball and
+put `leash` on your `PATH`. On macOS, a file downloaded with a browser is
+quarantined and will not run; `xattr -d com.apple.quarantine leash` clears that.
 
 From a checkout of this repository, with a recent stable Rust toolchain (the
 crate uses edition 2024):
@@ -44,12 +75,21 @@ This puts `leash` in `~/.cargo/bin`.
 ## For coding agents
 
 [`skills/leash/SKILL.md`](skills/leash/SKILL.md) is an agent skill that tells
-coding agents such as Claude Code when and how to run commands under `leash`.
-To make it available in all your projects:
+coding agents such as Claude Code and Antigravity (`agy`) when and how to run
+commands under `leash`. To make it available in all your projects:
+
+For Claude Code:
 
 ```
 mkdir -p ~/.claude/skills/leash
 curl -fsSL https://raw.githubusercontent.com/andriykohut/leash/main/skills/leash/SKILL.md -o ~/.claude/skills/leash/SKILL.md
+```
+
+For Antigravity (`agy`):
+
+```
+mkdir -p ~/.gemini/config/skills/leash
+curl -fsSL https://raw.githubusercontent.com/andriykohut/leash/main/skills/leash/SKILL.md -o ~/.gemini/config/skills/leash/SKILL.md
 ```
 
 ## Usage

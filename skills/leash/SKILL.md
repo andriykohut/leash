@@ -14,7 +14,8 @@ leash: killed 2 leftover processes: node (4120), sleep (4125)
 ```
 
 Check that it is installed with `command -v leash`. If it is not, ask the user
-before installing it (https://github.com/andriykohut/leash/releases).
+before installing it (`brew install andriykohut/tap/leash`, or see
+https://github.com/andriykohut/leash#install for APT, RPM, and binaries).
 
 ## When to use it
 
