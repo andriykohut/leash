@@ -4,12 +4,11 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
-
 jobs:
   create:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag matches the crate version
@@ -19,12 +18,20 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
             exit 1
           fi
-      - run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes
+      - name: Create draft release
+        run: |
+          args=(--draft --verify-tag --generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
         env:
           GH_TOKEN: ${{ github.token }}
 
   build:
     needs: create
+    permissions:
+      contents: write
     strategy:
       matrix:
         include:
@@ -32,8 +39,10 @@ jobs:
             target: aarch64-apple-darwin
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
+            linux_arch: amd64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
+            linux_arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -41,21 +50,181 @@ jobs:
       - run: cargo test --features fixtures
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --locked --target ${{ matrix.target }}
-      - name: Package
+      - name: Package tarball
         run: |
           name="leash-$GITHUB_REF_NAME-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/leash" README.md "$name/"
+          cp "target/${{ matrix.target }}/release/leash" README.md LICENSE "$name/"
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - run: gh release upload "$GITHUB_REF_NAME" leash-*.tar.gz leash-*.tar.gz.sha256
         env:
           GH_TOKEN: ${{ github.token }}
+      - name: Upload Linux binary artifact
+        if: matrix.linux_arch != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: leash-linux-${{ matrix.linux_arch }}
+          path: target/${{ matrix.target }}/release/leash
+          retention-days: 1
 
-  publish:
+  package:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Holds SIGNING_KEY and admits only v* tags.
+    environment: github-pages
+    env:
+      NFPM_VERSION: 2.49.2
+      NFPM_SHA256: 494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: leash-linux-amd64
+          path: dist/amd64
+      - uses: actions/download-artifact@v8
+        with:
+          name: leash-linux-arm64
+          path: dist/arm64
+      - name: Install pinned nfpm
+        run: |
+          tarball="nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
+          curl -fsSLo "$RUNNER_TEMP/$tarball" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/${tarball}"
+          printf '%s  %s\n' "$NFPM_SHA256" "$RUNNER_TEMP/$tarball" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" nfpm
+          chmod +x "$RUNNER_TEMP/nfpm"
+      - name: Build .deb and signed .rpm packages
+        run: |
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/signing-key.asc"
+          umask 022
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p out
+          for arch in amd64 arm64; do
+            case "$arch" in
+              amd64) rpm_arch=x86_64 ;;
+              arm64) rpm_arch=aarch64 ;;
+            esac
+            chmod 755 "dist/$arch/leash"
+            VERSION="$version" ARCH="$arch" BINARY_PATH="dist/$arch/leash" SIGNING_KEY_FILE="$RUNNER_TEMP/signing-key.asc" \
+              "$RUNNER_TEMP/nfpm" package -f packaging/nfpm.yaml -p deb -t "out/leash_${version}_${arch}.deb"
+            VERSION="$version" ARCH="$arch" BINARY_PATH="dist/$arch/leash" SIGNING_KEY_FILE="$RUNNER_TEMP/signing-key.asc" \
+              "$RUNNER_TEMP/nfpm" package -f packaging/nfpm.yaml -p rpm -t "out/leash-${version}-1.${rpm_arch}.rpm"
+          done
+          (
+            cd out
+            for f in *.deb *.rpm; do
+              sha256sum "$f" > "$f.sha256"
+            done
+          )
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+      - name: Upload packages to draft release
+        run: gh release upload "$GITHUB_REF_NAME" out/*.deb out/*.rpm out/*.sha256
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - run: gh release edit "$GITHUB_REF_NAME" --draft=false --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ github.token }}
+
+  repositories:
+    needs: publish
+    if: "!contains(github.ref_name, '-')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment: github-pages
+    outputs:
+      artifact: github-pages-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq apt-utils createrepo-c rpm
+      # Five releases keep the site far below the 1 GB limit of GitHub Pages.
+      - name: Download the packages of the last five releases
+        run: |
+          mkdir -p packages
+          for tag in $(gh release list --limit 5 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'); do
+            if gh release view "$tag" --json assets --jq '.assets[].name' | grep -Eq '\.(deb|rpm)$'; then
+              gh release download "$tag" --dir packages --pattern '*.deb' --pattern '*.rpm' --clobber
+            fi
+          done
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Build and verify the repositories
+        run: |
+          printf '%s\n' "$SIGNING_KEY" | gpg --batch --import
+          packaging/repo.sh packages site
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+      # deploy-pages refuses a run that holds two artifacts of one name, so each
+      # attempt names its own.
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          name: github-pages-${{ github.run_attempt }}
+          path: site
+
+  # A separate job, because deploy-pages can miss an artifact uploaded moments
+  # before it: https://github.com/actions/deploy-pages/issues/451
+  deploy:
+    needs: repositories
+    if: "!contains(github.ref_name, '-')"
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: deploy
+        with:
+          artifact_name: ${{ needs.repositories.outputs.artifact }}
+
+  homebrew:
+    needs: publish
+    if: "!contains(github.ref_name, '-')"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    environment: github-pages
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: repo
+      - uses: actions/checkout@v7
+        with:
+          repository: andriykohut/homebrew-tap
+          path: tap
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      - name: Download release checksums
+        run: |
+          mkdir -p sums
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir sums --pattern 'leash-*.tar.gz.sha256'
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Render and push Formula/leash.rb
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          repo/packaging/render-formula.sh "$version" sums tap/Formula/leash.rb
+          cd tap
+          if [ -n "$(git status --porcelain)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/leash.rb
+            git commit -m "leash $version"
+            git push
+          fi
