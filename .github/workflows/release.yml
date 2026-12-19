@@ -153,11 +153,20 @@ jobs:
       - name: Download the packages of the last five releases
         run: |
           mkdir -p packages
+          found_current=false
           for tag in $(gh release list --limit 5 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'); do
-            if gh release view "$tag" --json assets --jq '.assets[].name' | grep -Eq '\.(deb|rpm)$'; then
+            assets=$(gh release view "$tag" --json assets --jq '.assets[].name')
+            if printf '%s\n' "$assets" | grep -Eq '\.(deb|rpm)$'; then
               gh release download "$tag" --dir packages --pattern '*.deb' --pattern '*.rpm' --clobber
+              if [ "$tag" = "$GITHUB_REF_NAME" ]; then
+                found_current=true
+              fi
             fi
           done
+          if [ "$found_current" != true ]; then
+            echo "Current release $GITHUB_REF_NAME was not found with packages among the last five releases" >&2
+            exit 1
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
       - name: Build and verify the repositories
