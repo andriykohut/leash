@@ -69,6 +69,9 @@ class Leash < Formula
 
   def install
     bin.install "leash"
+    bash_completion.install "completions/leash.bash" => "leash"
+    zsh_completion.install "completions/_leash"
+    fish_completion.install "completions/leash.fish"
   end
 
   test do
