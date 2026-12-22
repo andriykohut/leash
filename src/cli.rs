@@ -9,21 +9,40 @@ use std::time::Duration;
 
 pub const USAGE: &str = "\
 Usage: leash [--keep PATTERN]... [--grace SECONDS] [--quiet] [--] COMMAND [ARGS...]
+       leash --completions SHELL
 
 Run COMMAND and, when it ends, terminate every process it started.
 
 Options:
-  --keep PATTERN   Spare leftover processes whose command line contains PATTERN.
-                   May be repeated.
-  --grace SECONDS  How long leftovers get to exit after SIGTERM before SIGKILL,
-                   and how long the command gets after leash passes on SIGTERM
-                   or SIGHUP to it. Decimals are accepted. Default: 5.
-  --quiet          Do not print the summary line.
-  --help           Print this help and exit.
-  --version        Print the version and exit.
+  --keep PATTERN       Spare leftover processes whose command line contains PATTERN.
+                       May be repeated.
+  --grace SECONDS      How long leftovers get to exit after SIGTERM before SIGKILL,
+                       and how long the command gets after leash passes on SIGTERM
+                       or SIGHUP to it. Decimals are accepted. Default: 5.
+  --quiet              Do not print the summary line.
+  --completions SHELL  Print shell completion script (bash, zsh, fish) and exit.
+  --help               Print this help and exit.
+  --version            Print the version and exit.
 ";
 
 const DEFAULT_GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Shell {
+    pub fn script(self) -> &'static str {
+        match self {
+            Shell::Bash => include_str!("../completions/leash.bash"),
+            Shell::Zsh => include_str!("../completions/_leash"),
+            Shell::Fish => include_str!("../completions/leash.fish"),
+        }
+    }
+}
 
 /// A validated request to run a command under supervision.
 pub struct Config {
@@ -39,6 +58,7 @@ pub struct Config {
 
 pub enum Parsed {
     Run(Config),
+    Completions(Shell),
     Help,
     Version,
 }
@@ -95,6 +115,21 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, UsageEr
                             .ok_or_else(|| {
                                 usage("--grace needs a non-negative number of seconds")
                             })?;
+                    }
+                    "--completions" => {
+                        let value = option_value(name, inline, &mut args)?;
+                        let shell = match value.to_str() {
+                            Some("bash") => Shell::Bash,
+                            Some("zsh") => Shell::Zsh,
+                            Some("fish") => Shell::Fish,
+                            _ => {
+                                return Err(usage(&format!(
+                                    "unknown shell '{}'; expected bash, zsh, or fish",
+                                    value.to_string_lossy()
+                                )));
+                            }
+                        };
+                        return Ok(Parsed::Completions(shell));
                     }
                     _ => return Err(usage(&format!("unknown option '{option}'"))),
                 }
@@ -189,6 +224,36 @@ mod tests {
         assert!(matches!(p(&["--version"]), Ok(Parsed::Version)));
     }
     #[test]
+    fn completions_flag_accepts_both_forms() {
+        assert!(matches!(
+            p(&["--completions", "bash"]),
+            Ok(Parsed::Completions(Shell::Bash))
+        ));
+        assert!(matches!(
+            p(&["--completions", "zsh"]),
+            Ok(Parsed::Completions(Shell::Zsh))
+        ));
+        assert!(matches!(
+            p(&["--completions", "fish"]),
+            Ok(Parsed::Completions(Shell::Fish))
+        ));
+        assert!(matches!(
+            p(&["--completions=zsh"]),
+            Ok(Parsed::Completions(Shell::Zsh))
+        ));
+    }
+    #[test]
+    fn completions_after_command_passes_through() {
+        assert_eq!(
+            cfg(&["echo", "--completions", "zsh"]).command,
+            ["echo", "--completions", "zsh"]
+        );
+        assert_eq!(
+            cfg(&["--", "--completions", "zsh"]).command,
+            ["--completions", "zsh"]
+        );
+    }
+    #[test]
     fn rejects_bad_input() {
         for bad in [
             &[][..],
@@ -199,6 +264,10 @@ mod tests {
             &["--grace"],
             &["--keep", "", "x"],
             &["--keep"],
+            &["--completions"],
+            &["--completions", ""],
+            &["--completions", "powershell"],
+            &["--completions=tcsh"],
         ] {
             assert!(p(bad).is_err(), "{bad:?}");
         }

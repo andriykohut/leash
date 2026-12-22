@@ -511,3 +511,67 @@ fn fish_script_has_valid_structure_and_behavior() {
         "fish mistook --keep value for COMMAND"
     );
 }
+
+#[test]
+fn cli_prints_exact_completion_scripts() {
+    for (args, filename) in [
+        (&["--completions", "bash"][..], "leash.bash"),
+        (&["--completions", "zsh"][..], "_leash"),
+        (&["--completions", "fish"][..], "leash.fish"),
+        (&["--completions=zsh"][..], "_leash"),
+    ] {
+        let r = leash(args);
+        assert!(r.status.success(), "{args:?} failed: {}", r.stderr);
+        assert_eq!(r.stderr, "", "{args:?} wrote unexpected stderr");
+        let expected = fs::read_to_string(completions_dir().join(filename)).unwrap();
+        assert_eq!(r.stdout, expected, "{args:?} did not match {filename}");
+    }
+}
+
+#[test]
+fn cli_rejects_missing_or_unknown_shell() {
+    for (args, expected_msg) in [
+        (&["--completions"][..], "--completions needs a value"),
+        (
+            &["--completions", "pwsh"][..],
+            "unknown shell 'pwsh'; expected bash, zsh, or fish",
+        ),
+    ] {
+        let r = leash(args);
+        assert_eq!(r.status.code(), Some(125), "{args:?} exit code");
+        assert_eq!(r.stdout, "", "{args:?} wrote unexpected stdout");
+        assert!(
+            r.stderr.starts_with("leash: "),
+            "{args:?} stderr missing prefix: {}",
+            r.stderr
+        );
+        assert!(
+            r.stderr.contains(expected_msg),
+            "{args:?} stderr missing {expected_msg:?}: {}",
+            r.stderr
+        );
+        assert!(
+            r.stderr.contains("Try 'leash --help'."),
+            "{args:?} stderr missing help hint: {}",
+            r.stderr
+        );
+    }
+}
+
+#[test]
+fn cli_passes_completions_flag_through_after_command() {
+    let r = leash(&["/usr/bin/printf", "%s|%s", "--completions", "zsh"]);
+    assert!(r.status.success(), "stderr: {}", r.stderr);
+    assert_eq!(r.stdout, "--completions|zsh");
+}
+
+#[test]
+fn cli_help_documents_completions() {
+    let r = leash(&["--help"]);
+    assert!(r.status.success());
+    assert!(
+        r.stdout.contains("--completions"),
+        "--help missing --completions:\n{}",
+        r.stdout
+    );
+}

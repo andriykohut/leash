@@ -15,6 +15,10 @@ use run::SpawnError;
 fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(config)) => supervise(config),
+        Ok(Parsed::Completions(shell)) => {
+            print!("{}", shell.script());
+            ExitCode::SUCCESS
+        }
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             ExitCode::SUCCESS
