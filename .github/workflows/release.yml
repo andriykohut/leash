@@ -54,7 +54,7 @@ jobs:
         run: |
           name="leash-$GITHUB_REF_NAME-${{ matrix.target }}"
           mkdir "$name"
-          cp "target/${{ matrix.target }}/release/leash" README.md LICENSE "$name/"
+          cp -R "target/${{ matrix.target }}/release/leash" README.md LICENSE completions "$name/"
           tar -czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
       - run: gh release upload "$GITHUB_REF_NAME" leash-*.tar.gz leash-*.tar.gz.sha256

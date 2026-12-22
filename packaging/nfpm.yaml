@@ -24,6 +24,24 @@ contents:
     dst: /usr/share/doc/leash/LICENSE
     file_info:
       mode: 0644
+  - src: completions/leash.bash
+    dst: /usr/share/bash-completion/completions/leash
+    file_info:
+      mode: 0644
+  - src: completions/leash.fish
+    dst: /usr/share/fish/vendor_completions.d/leash.fish
+    file_info:
+      mode: 0644
+  - src: completions/_leash
+    dst: /usr/share/zsh/vendor-completions/_leash
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: completions/_leash
+    dst: /usr/share/zsh/site-functions/_leash
+    packager: rpm
+    file_info:
+      mode: 0644
 
 rpm:
   signature:

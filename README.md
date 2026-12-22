@@ -72,6 +72,37 @@ cargo install --path .
 
 This puts `leash` in `~/.cargo/bin`.
 
+### Shell completion
+
+Homebrew, APT, and DNF packages install completion scripts for bash, zsh, and
+fish automatically (on macOS, Homebrew zsh completions require Homebrew's
+`site-functions` directory in `$fpath` before `compinit`, which Oh My Zsh and
+[Homebrew's shell completion setup](https://docs.brew.sh/Shell-Completion)
+configure).
+
+If you installed from a release tarball or with `cargo install`, enable
+completions manually:
+
+**zsh** (add to `~/.zshrc`, after `compinit`):
+
+```sh
+eval "$(leash --completions zsh)"
+```
+
+Or save `leash --completions zsh` as `_leash` in a directory on your `$fpath`.
+
+**bash** (add to `~/.bashrc`):
+
+```sh
+eval "$(leash --completions bash)"
+```
+
+**fish**:
+
+```sh
+leash --completions fish > ~/.config/fish/completions/leash.fish
+```
+
 ## For coding agents
 
 [`skills/leash/SKILL.md`](skills/leash/SKILL.md) is an agent skill that tells
@@ -96,6 +127,7 @@ curl -fsSL https://raw.githubusercontent.com/andriykohut/leash/main/skills/leash
 
 ```
 leash [--keep PATTERN]... [--grace SECONDS] [--quiet] [--] COMMAND [ARGS...]
+leash --completions SHELL
 ```
 
 - `--keep PATTERN` spares leftover processes whose command line contains
@@ -105,6 +137,8 @@ leash [--keep PATTERN]... [--grace SECONDS] [--quiet] [--] COMMAND [ARGS...]
   they get SIGKILL, and how long the command gets after `leash` passes on
   SIGTERM or SIGHUP to it. Decimals are accepted. Default: 5.
 - `--quiet` does not print the summary line.
+- `--completions SHELL` prints the shell completion script (`bash`, `zsh`, or
+  `fish`) and exits.
 - `--help` prints the usage text and exits.
 - `--version` prints the version and exits.
 
