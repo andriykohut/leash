@@ -66,8 +66,31 @@ run_case opts 1 leash --
 
 # 2. --completions value (separate word, single-word =, and =-split)
 run_case comp_sep 2 leash --completions ""
-run_case comp_eq_single 1 leash --completions=z
+COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
+run_case comp_eq_single_with_wb 1 leash --completions=z
+COMP_WORDBREAKS=$' \t\n"\'><;|&(:'
+run_case comp_eq_single_no_wb 1 leash --completions=z
+COMP_WORDBREAKS=$' \t\n"\'><=;|&(:'
 run_case comp_eq_split 3 leash --completions = z
+
+# Bash 5 splits `leash --completions=<TAB>` into (leash --completions =) with $2=""
+COMP_WORDS=(leash --completions =)
+COMP_CWORD=2
+COMP_LINE="leash --completions="
+COMP_POINT=${{#COMP_LINE}}
+COMPREPLY=()
+_leash leash "" --completions
+printf 'comp_eq_bash5_empty:%s\n' "${{COMPREPLY[*]}}"
+
+COMP_WORDS=(leash --completions =)
+COMP_CWORD=2
+COMP_LINE="leash --completions ="
+COMP_POINT=${{#COMP_LINE}}
+COMPREPLY=()
+_leash leash "" --completions
+printf 'comp_eq_bash5_spaced:%s\n' "${{COMPREPLY[*]}}"
+COMP_LINE=""
+COMP_POINT=0
 
 # 3. --keep and --grace suppress filename noise
 run_case keep_sep 2 leash --keep ""
@@ -85,7 +108,11 @@ run_case cmd_fallback 2 leash --quiet sh
 
 # 6. Delegation offset with _comp_command_offset (bash-completion >= 2.12)
 _comp_command_offset() {{
-    COMPREPLY=("COMP_OFFSET:$1")
+    if [ "${{words+set}}" = "set" ]; then
+        COMPREPLY=("WORDS_WAS_SET:$1")
+    else
+        COMPREPLY=("COMP_OFFSET:$1")
+    fi
 }}
 run_case del_v2_quiet 3 leash --quiet git ch
 run_case del_v2_multi 6 leash --keep node --grace 2.5 git ch
@@ -95,13 +122,20 @@ run_case del_v2_dd 3 leash -- git ch
 run_case del_v2_dd_dash 3 leash -- --weird arg
 unset -f _comp_command_offset
 
-# 7. Delegation offset with _command_offset (bash-completion 2.x)
+# 7. Delegation offset with _command_offset (bash-completion 2.x) even when _init_completion -n = reassembles words
+_init_completion() {{
+    words=(leash --keep=node git ch)
+    cword=3
+    cur="ch"
+    prev="git"
+}}
 _command_offset() {{
     COMPREPLY=("LEGACY_OFFSET:$1")
 }}
 run_case del_v1_quiet 3 leash --quiet git ch
 run_case del_v1_eq_split 5 leash --keep = node git ch
 run_case del_v1_dd 3 leash -- git ch
+unset -f _init_completion _command_offset
 "#,
         bash_file = bash_file.display()
     );
@@ -146,8 +180,17 @@ run_case del_v1_dd 3 leash -- git ch
             "expected {sh} in comp_sep: {comp_sep}"
         );
     }
-    assert_eq!(get("comp_eq_single"), "--completions=zsh");
+    assert_eq!(get("comp_eq_single_with_wb"), "zsh");
+    assert_eq!(get("comp_eq_single_no_wb"), "--completions=zsh");
     assert_eq!(get("comp_eq_split"), "zsh");
+    let bash5_empty = get("comp_eq_bash5_empty");
+    for sh in ["bash", "zsh", "fish"] {
+        assert!(
+            bash5_empty.split_whitespace().any(|w| w == sh),
+            "expected {sh} in comp_eq_bash5_empty: {bash5_empty}"
+        );
+    }
+    assert_eq!(get("comp_eq_bash5_spaced"), "");
 
     for label in [
         "keep_sep",
@@ -186,6 +229,93 @@ run_case del_v1_dd 3 leash -- git ch
     assert_eq!(get("del_v1_quiet"), "LEGACY_OFFSET:2");
     assert_eq!(get("del_v1_eq_split"), "LEGACY_OFFSET:4");
     assert_eq!(get("del_v1_dd"), "LEGACY_OFFSET:2");
+}
+
+#[test]
+fn bash_pty_completes_inline_equals_without_duplication() {
+    let Some(python) = which("python3") else {
+        return;
+    };
+    let bash_file = completions_dir().join("leash.bash");
+    let mut shells = vec!["/bin/bash".to_owned()];
+    if let Some(path_bash) = which("bash")
+        && path_bash != "/bin/bash"
+    {
+        shells.push(path_bash);
+    }
+
+    let py = r#"
+import os, pty, select, signal, subprocess, sys, time
+
+bash_bin, comp_file = sys.argv[1], sys.argv[2]
+
+def run_pty(keys):
+    master, slave = pty.openpty()
+    env = dict(os.environ, TERM="dumb", PS1="__PROMPT__ ")
+    p = subprocess.Popen(
+        [bash_bin, "--noprofile", "--norc", "-i"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+    )
+    os.close(slave)
+
+    def drain(timeout=0.35):
+        out = b""
+        end = time.time() + timeout
+        while time.time() < end:
+            r, _, _ = select.select([master], [], [], 0.03)
+            if r:
+                try:
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                    out += chunk
+                except OSError:
+                    break
+        return out
+
+    try:
+        drain(0.3)
+        os.write(master, f'source "{comp_file}"\n'.encode())
+        drain(0.3)
+        os.write(master, keys)
+        raw = drain(0.5)
+        os.write(master, b"\x03exit\n")
+        drain(0.1)
+    finally:
+        try:
+            os.close(master)
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    return raw.decode("utf-8", errors="replace")
+
+out_z = run_pty(b"leash --completions=z\t").replace("\x07", "")
+assert "--completions=--completions=" not in out_z, f"duplicated prefix in {bash_bin}: {out_z!r}"
+assert "--completions=zsh" in out_z, f"missing --completions=zsh in {bash_bin}: {out_z!r}"
+
+out_empty = run_pty(b"leash --completions=\t\t").replace("\x07", "")
+assert "--completions=--completions=" not in out_empty, f"duplicated prefix in {bash_bin}: {out_empty!r}"
+for sh in ("bash", "zsh", "fish"):
+    assert sh in out_empty, f"missing {sh} in {bash_bin} for --completions=<TAB><TAB>: {out_empty!r}"
+"#;
+
+    for bash_bin in shells {
+        let out = Command::new(&python)
+            .args(["-c", py, &bash_bin, bash_file.to_str().unwrap()])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "bash PTY check failed for {bash_bin}:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]

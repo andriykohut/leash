@@ -1,37 +1,29 @@
 # Bash completion for leash
 
 _leash() {
-    local cur prev words cword
-    if declare -F _comp_initialize >/dev/null 2>&1; then
-        _comp_initialize -n = -- "$@" || return
-    elif declare -F _init_completion >/dev/null 2>&1; then
-        _init_completion -n = || return
-    else
-        cur="${COMP_WORDS[COMP_CWORD]}"
-        prev="${COMP_WORDS[COMP_CWORD - 1]}"
-        words=("${COMP_WORDS[@]}")
-        cword=$COMP_CWORD
-    fi
+    local cword=$COMP_CWORD
+    local cur="${COMP_WORDS[cword]}"
+    local arg_cur="$2"
 
     local i=1
     local cmd_idx=-1
     local expecting=""
     while [ "$i" -lt "$cword" ]; do
-        case "${words[i]}" in
+        case "${COMP_WORDS[i]}" in
             --)
                 cmd_idx=$((i + 1))
                 break
                 ;;
             --keep|--grace|--completions)
-                if [ $((i + 1)) -lt "$cword" ] && [ "${words[i + 1]}" = "=" ]; then
+                if [ $((i + 1)) -lt "$cword" ] && [ "${COMP_WORDS[i + 1]}" = "=" ]; then
                     if [ $((i + 2)) -eq "$cword" ]; then
-                        expecting="${words[i]}"
+                        expecting="${COMP_WORDS[i]}"
                         break
                     fi
                     i=$((i + 3))
                 else
                     if [ $((i + 1)) -eq "$cword" ]; then
-                        expecting="${words[i]}"
+                        expecting="${COMP_WORDS[i]}"
                         break
                     fi
                     i=$((i + 2))
@@ -56,7 +48,17 @@ _leash() {
             return 0
             ;;
         --completions)
-            COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur" || true))
+            local shell_prefix="$cur"
+            if [ "$cur" = "=" ]; then
+                if [ -n "$COMP_LINE" ]; then
+                    case "${COMP_LINE:0:COMP_POINT}" in
+                        *--completions=) shell_prefix="" ;;
+                    esac
+                elif [ -z "$arg_cur" ]; then
+                    shell_prefix=""
+                fi
+            fi
+            COMPREPLY=($(compgen -W "bash zsh fish" -- "$shell_prefix" || true))
             return 0
             ;;
     esac
@@ -71,11 +73,22 @@ _leash() {
                 local prefix="${cur#--completions=}"
                 local sh
                 COMPREPLY=()
-                for sh in bash zsh fish; do
-                    case "$sh" in
-                        "$prefix"*) COMPREPLY+=("--completions=$sh") ;;
-                    esac
-                done
+                case "$COMP_WORDBREAKS" in
+                    *=*)
+                        for sh in bash zsh fish; do
+                            case "$sh" in
+                                "$prefix"*) COMPREPLY+=("$sh") ;;
+                            esac
+                        done
+                        ;;
+                    *)
+                        for sh in bash zsh fish; do
+                            case "$sh" in
+                                "$prefix"*) COMPREPLY+=("--completions=$sh") ;;
+                            esac
+                        done
+                        ;;
+                esac
                 return 0
                 ;;
             -*)
@@ -87,6 +100,8 @@ _leash() {
     fi
 
     if declare -F _comp_command_offset >/dev/null 2>&1; then
+        local words
+        unset -v words
         _comp_command_offset "$cmd_idx"
     elif declare -F _command_offset >/dev/null 2>&1; then
         _command_offset "$cmd_idx"
