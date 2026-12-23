@@ -66,12 +66,19 @@ fn shorten(cmdline: &str) -> String {
     text.chars().take(WIDTH - 1).chain(['…']).collect()
 }
 
-/// `/a/b/c` as `…/c`. Any other word, including `/` and `/a`, is returned as it is.
+/// `/a/b/c` as `…/c`, also for each path in a list such as `/a/b:/c/d`. A word
+/// that does not start with `/` is returned as it is, and so are `/` and `/a`.
 fn without_directories(word: &str) -> String {
-    match word.trim_end_matches('/').rfind('/') {
-        Some(last) if last > 0 && word.starts_with('/') => format!("…{}", &word[last..]),
-        _ => word.to_owned(),
+    if !word.starts_with('/') {
+        return word.to_owned();
     }
+    word.split(':')
+        .map(|path| match path.trim_end_matches('/').rfind('/') {
+            Some(last) if last > 0 && path.starts_with('/') => format!("…{}", &path[last..]),
+            _ => path.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 #[cfg(test)]
@@ -173,6 +180,14 @@ mod tests {
             "…/node …/vite.js --port 5199"
         );
         assert_eq!(shorten("ls / /x /a/b/"), "ls / /x …/b/");
+    }
+
+    #[test]
+    fn each_path_in_a_list_loses_its_directories() {
+        assert_eq!(
+            shorten("java -cp /opt/a/app.jar:/opt/b/lib.jar:conf Main"),
+            "java -cp …/app.jar:…/lib.jar:conf Main"
+        );
     }
 
     #[test]

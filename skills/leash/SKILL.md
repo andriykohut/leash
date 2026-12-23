@@ -40,7 +40,7 @@ returns: `leash sh -c 'server &'` kills the server at once.
   for example `--keep GradleDaemon`. Repeatable.
 - `--grace SECONDS`: time between SIGTERM and SIGKILL (default 5).
 - `--quiet`: no summary. Use it when arguments contain secrets, because the
-  summary shows command lines.
+  summary shows command lines. It also hides what could not be killed.
 
 Options go before the command; everything after the command name belongs to
 the command.

@@ -162,7 +162,7 @@ fn zombie(stat: &Stat) -> bool {
 }
 
 /// The description of the process in `stat`. Its command line is the process
-/// name when `/proc/<pid>/cmdline` is empty or cannot be read, as when the
+/// name when `/proc/<pid>/cmdline` is blank or cannot be read, as when the
 /// process or its main thread has just exited.
 fn describe(stat: Stat) -> ProcInfo {
     let text = fs::read(format!("/proc/{}/cmdline", stat.pid))
@@ -171,7 +171,11 @@ fn describe(stat: Stat) -> ProcInfo {
     ProcInfo {
         id: id_of(&stat),
         ppid: stat.ppid,
-        cmdline: if text.is_empty() { stat.comm } else { text },
+        cmdline: if text.trim().is_empty() {
+            stat.comm
+        } else {
+            text
+        },
     }
 }
 

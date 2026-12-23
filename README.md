@@ -199,14 +199,15 @@ five, a last line says `and N more`. Nothing is printed when no leftover was
 found, or with `--quiet`.
 
 Command lines are shortened: an absolute path loses its directories
-(`/work/node_modules/vite/bin/vite.js` becomes `…/vite.js`), and what is still
-longer than 80 characters is cut. A `…` marks both. Newlines and other control
+(`/work/node_modules/vite/bin/vite.js` becomes `…/vite.js`), also in a list
+such as a Java classpath, and what is still longer than 80 characters is cut. A `…` marks both. Newlines and other control
 characters are shown as spaces. `--keep` matches the full command line, so any
 part of the text without a `…` can be used as a pattern, unless one of its
 spaces stands for a control character.
 
 The summary can show secrets that were passed as arguments, such as
-`--token=...`, and CI logs keep them. Use `--quiet` for such commands.
+`--token=...`, and CI logs keep them. Use `--quiet` for such commands. It hides
+the whole summary, so it does not tell you what could not be killed either.
 
 ## Exit codes
 

@@ -20,7 +20,7 @@ pub struct ProcInfo {
     pub id: ProcId,
     pub ppid: i32,
     /// The full command line, which `--keep` patterns match against. The
-    /// program name when the system does not reveal the command line.
+    /// program name when the command line is blank or cannot be read.
     pub cmdline: String,
 }
 
