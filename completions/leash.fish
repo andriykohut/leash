@@ -71,7 +71,7 @@ end
 complete -c leash -f
 complete -c leash -n __leash_no_subcommand -l keep -x -d 'Spare leftover processes matching PATTERN'
 complete -c leash -n __leash_no_subcommand -l grace -x -d 'Seconds between SIGTERM and SIGKILL'
-complete -c leash -n __leash_no_subcommand -l quiet -d 'Do not print the summary line'
+complete -c leash -n __leash_no_subcommand -l quiet -d 'Do not print the summary'
 complete -c leash -n __leash_no_subcommand -l completions -x -a 'bash zsh fish' -d 'Print shell completion script and exit'
 complete -c leash -n __leash_no_subcommand -l help -d 'Print this help and exit'
 complete -c leash -n __leash_no_subcommand -l version -d 'Print the version and exit'

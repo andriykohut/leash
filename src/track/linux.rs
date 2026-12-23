@@ -168,16 +168,10 @@ fn describe(stat: Stat) -> ProcInfo {
     let text = fs::read(format!("/proc/{}/cmdline", stat.pid))
         .map(|raw| procfs::cmdline_text(&raw))
         .unwrap_or_default();
-    let cmdline = if text.is_empty() {
-        stat.comm.clone()
-    } else {
-        text
-    };
     ProcInfo {
         id: id_of(&stat),
         ppid: stat.ppid,
-        name: stat.comm,
-        cmdline,
+        cmdline: if text.is_empty() { stat.comm } else { text },
     }
 }
 

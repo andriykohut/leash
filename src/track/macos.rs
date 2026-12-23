@@ -312,14 +312,13 @@ pub(crate) fn info(pid: i32) -> Option<ProcInfo> {
         name if name.is_empty() => c_string(&bsd.pbi_comm),
         name => name,
     };
-    let cmdline = argv(pid).map_or_else(|| name.clone(), |words| words.join(" "));
+    let cmdline = argv(pid).map_or(name, |words| words.join(" "));
     Some(ProcInfo {
         id: ProcId {
             pid,
             start: start_token(&bsd),
         },
         ppid: bsd.pbi_ppid as i32,
-        name,
         cmdline,
     })
 }
@@ -483,7 +482,6 @@ mod tests {
         let c = sleeper();
         let i = info(c.id() as i32).unwrap();
         assert_eq!(i.ppid, me());
-        assert_eq!(i.name, "sleep");
         assert_eq!(i.cmdline, "/bin/sleep 30");
         assert!(i.id.start > 0);
     }

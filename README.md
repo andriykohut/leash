@@ -12,7 +12,10 @@ it cannot see.
 ```
 $ leash ./e2e.py
 ...
-leash: killed 3 leftover processes: sleep (96833), node (96836), sleep (96839)
+leash: killed 3 leftover processes:
+  96833  sleep 300
+  96836  node …/vite.js --port 5199
+  96839  sleep 300
 ```
 
 If `e2e.py` starts a dev server, an emulator or a browser and then exits, or
@@ -136,7 +139,7 @@ leash --completions SHELL
 - `--grace SECONDS` is how long leftovers get to exit after SIGTERM before
   they get SIGKILL, and how long the command gets after `leash` passes on
   SIGTERM or SIGHUP to it. Decimals are accepted. Default: 5.
-- `--quiet` does not print the summary line.
+- `--quiet` does not print the summary.
 - `--completions SHELL` prints the shell completion script (`bash`, `zsh`, or
   `fish`) and exits.
 - `--help` prints the usage text and exits.
@@ -177,18 +180,33 @@ Signals:
 
 ## What it prints
 
-When something was killed, kept or could not be killed, `leash` prints one
-line for each to stderr, in this order:
+When something was killed, kept or could not be killed, `leash` prints a
+summary to stderr, in this order:
 
 ```
-leash: killed 3 leftover processes: sleep (96833), node (96836), sleep (96839)
-leash: kept 1 process (--keep): java (80000)
-leash: could not kill 2 processes: rootthing (7), x (8)
+leash: killed 3 leftover processes:
+  96833  sleep 300
+  96836  node …/vite.js --port 5199
+  96839  sleep 300
+leash: kept 1 process (--keep):
+  80000  …/java -cp …/gradle-daemon-main.jar org.gradle.launcher.daemon.bootstrap.Gradle…
+leash: could not kill 1 process:
+  96841  rootthing
 ```
 
-Each line names the process and its pid, sorted by pid. After five, the line
-ends with `and N more`. Nothing is printed when no leftover was found, or with
-`--quiet`.
+Each process has a line with its pid and command line, sorted by pid. After
+five, a last line says `and N more`. Nothing is printed when no leftover was
+found, or with `--quiet`.
+
+Command lines are shortened: an absolute path loses its directories
+(`/work/node_modules/vite/bin/vite.js` becomes `…/vite.js`), and what is still
+longer than 80 characters is cut. A `…` marks both. Newlines and other control
+characters are shown as spaces. `--keep` matches the full command line, so any
+part of the text without a `…` can be used as a pattern, unless one of its
+spaces stands for a control character.
+
+The summary can show secrets that were passed as arguments, such as
+`--token=...`, and CI logs keep them. Use `--quiet` for such commands.
 
 ## Exit codes
 
@@ -312,10 +330,11 @@ leash: warning: cannot read /proc; leftovers may still be running
    responsibility for itself? See Known gaps.
 
 **`leash` killed something you wanted to keep.** Add `--keep PATTERN`, where
-the pattern is part of that process's command line, as shown by `ps -o args`.
+the pattern is part of that process's command line. Copy it from the summary,
+without any `…`, or from `ps -o args`.
 
-**No summary line.** Either `leash` found nothing left, or `--quiet` was given.
-A process `leash` cannot see (see Known gaps) never gets a line.
+**No summary.** Either `leash` found nothing left, or `--quiet` was given.
+A process `leash` cannot see (see Known gaps) is never listed.
 
 ## Tested on
 

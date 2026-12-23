@@ -4,7 +4,7 @@ _leash() {
   _arguments -S -A "-" \
     '*--keep=[spare leftover processes whose command line contains PATTERN]:pattern:' \
     '--grace=[how long leftovers get to exit after SIGTERM before SIGKILL]:seconds:' \
-    '--quiet[do not print the summary line]' \
+    '--quiet[do not print the summary]' \
     '(- *)--completions=[print shell completion script and exit]:shell:(bash zsh fish)' \
     '(- *)--help[print this help and exit]' \
     '(- *)--version[print the version and exit]' \

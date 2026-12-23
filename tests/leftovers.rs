@@ -42,7 +42,7 @@ fn says_what_it_killed() {
     assert_eq!(
         r.stderr.trim(),
         format!(
-            "leash: killed 1 leftover process: orphaner ({})",
+            "leash: killed 1 leftover process:\n  {}  …/orphaner leave …/p.pid",
             read_pid(&f)
         )
     );
@@ -75,7 +75,7 @@ fn keep_spares_and_reports() {
     assert!(alive(pid));
     assert_eq!(
         r.stderr.trim(),
-        format!("leash: kept 1 process (--keep): orphaner ({pid})")
+        format!("leash: kept 1 process (--keep):\n  {pid}  …/orphaner leave …/p.pid")
     );
     kill_now(pid);
 }

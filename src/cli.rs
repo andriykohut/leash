@@ -19,7 +19,7 @@ Options:
   --grace SECONDS      How long leftovers get to exit after SIGTERM before SIGKILL,
                        and how long the command gets after leash passes on SIGTERM
                        or SIGHUP to it. Decimals are accepted. Default: 5.
-  --quiet              Do not print the summary line.
+  --quiet              Do not print the summary.
   --completions SHELL  Print shell completion script (bash, zsh, fish) and exit.
   --help               Print this help and exit.
   --version            Print the version and exit.
@@ -50,7 +50,7 @@ pub struct Config {
     pub keep: Vec<String>,
     /// Time leftovers get to exit after SIGTERM before they are sent SIGKILL.
     pub grace: Duration,
-    /// Suppress the summary line.
+    /// Suppress the summary.
     pub quiet: bool,
     /// The command and its arguments. Never empty.
     pub command: Vec<OsString>,

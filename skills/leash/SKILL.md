@@ -7,10 +7,13 @@ description: Run a command under `leash` so every process it starts is killed wh
 
 `leash <command>` runs the command unchanged (same output, environment and
 exit status) and, when it ends, kills every process it started, including
-ones that detached. It prints one summary line on stderr per kind of result:
+ones that detached. It then prints a summary on stderr, with the pid and
+shortened command line of each process:
 
 ```
-leash: killed 2 leftover processes: node (4120), sleep (4125)
+leash: killed 2 leftover processes:
+  4120  node …/vite.js --port 5199
+  4125  sleep 300
 ```
 
 Check that it is installed with `command -v leash`. If it is not, ask the user
@@ -36,7 +39,8 @@ returns: `leash sh -c 'server &'` kills the server at once.
 - `--keep PATTERN`: spare leftovers whose command line contains PATTERN,
   for example `--keep GradleDaemon`. Repeatable.
 - `--grace SECONDS`: time between SIGTERM and SIGKILL (default 5).
-- `--quiet`: no summary line.
+- `--quiet`: no summary. Use it when arguments contain secrets, because the
+  summary shows command lines.
 
 Options go before the command; everything after the command name belongs to
 the command.
@@ -45,8 +49,9 @@ the command.
 
 - The exit status is the command's own. `125`: wrong use of `leash`; `126`:
   the command cannot be executed; `127`: not found.
-- A `killed` line means the command left those processes behind; mention it
-  if it matters to the user. `could not kill` lists processes that are still
+- `killed` lists processes the command left behind; mention them if it matters
+  to the user. To spare one next time, pass part of its command line to
+  `--keep`, without any `…`. `could not kill` lists processes that are still
   running, usually because they belong to another user.
 - `leash: warning: cannot track processes on this system; nothing will be
   cleaned up` means the command ran but nothing was cleaned up.
