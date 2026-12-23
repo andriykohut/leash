@@ -3,11 +3,15 @@
 use crate::cleanup::Report;
 use crate::proc::ProcInfo;
 
-/// Entries named per line before the rest are folded into "and N more".
+/// Processes listed per group before the rest are folded into "and N more".
 const SHOWN: usize = 5;
 
-/// One line each for killed, kept and stuck processes, in that order, omitting
-/// any group that is empty. Entries are sorted by pid.
+/// Most characters shown of one command line, counting the `…` that marks a cut.
+const WIDTH: usize = 80;
+
+/// A heading and one indented line per process for the killed, kept and stuck
+/// groups, in that order, omitting any group that is empty. Processes are
+/// sorted by pid, and their command lines are shortened to fit one line each.
 pub fn lines(report: &Report) -> Vec<String> {
     [
         (&report.killed, "killed", "leftover ", ""),
@@ -16,26 +20,65 @@ pub fn lines(report: &Report) -> Vec<String> {
     ]
     .into_iter()
     .filter(|(procs, ..)| !procs.is_empty())
-    .map(|(procs, verb, qualifier, note)| {
+    .flat_map(|(procs, verb, qualifier, note)| {
         let n = procs.len();
         let noun = if n == 1 { "process" } else { "processes" };
-        format!("leash: {verb} {n} {qualifier}{noun}{note}: {}", list(procs))
+        let mut group = vec![format!("leash: {verb} {n} {qualifier}{noun}{note}:")];
+        group.extend(list(procs));
+        group
     })
     .collect()
 }
 
-fn list(procs: &[ProcInfo]) -> String {
+fn list(procs: &[ProcInfo]) -> Vec<String> {
     let mut sorted: Vec<&ProcInfo> = procs.iter().collect();
     sorted.sort_by_key(|p| p.id.pid);
-    let mut entries: Vec<String> = sorted
+    let shown = &sorted[..sorted.len().min(SHOWN)];
+    let pid_width = shown
+        .last()
+        .map_or(0, |widest| widest.id.pid.to_string().len());
+    let mut entries: Vec<String> = shown
         .iter()
-        .take(SHOWN)
-        .map(|p| format!("{} ({})", p.name, p.id.pid))
+        .map(|p| format!("  {:>pid_width$}  {}", p.id.pid, shorten(&p.cmdline)))
         .collect();
     if sorted.len() > SHOWN {
-        entries.push(format!("and {} more", sorted.len() - SHOWN));
+        entries.push(format!("  and {} more", sorted.len() - SHOWN));
     }
-    entries.join(", ")
+    entries
+}
+
+/// `cmdline` as one line of at most [`WIDTH`] characters. `…` stands for the
+/// directories of each absolute path and for whatever is cut off the end.
+/// Control characters become spaces.
+fn shorten(cmdline: &str) -> String {
+    // A process that rewrites its title can leave the rest of its argument
+    // space behind as padding, so spaces at the ends carry nothing.
+    let text = cmdline
+        .replace(char::is_control, " ")
+        .trim()
+        .split(' ')
+        .map(without_directories)
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.chars().count() <= WIDTH {
+        return text;
+    }
+    text.chars().take(WIDTH - 1).chain(['…']).collect()
+}
+
+/// `/a/b/c` as `…/c`, also for each path in a list such as `/a/b:/c/d`. A word
+/// that does not start with `/` is returned as it is, and so are `/` and `/a`.
+fn without_directories(word: &str) -> String {
+    if !word.starts_with('/') {
+        return word.to_owned();
+    }
+    word.split(':')
+        .map(|path| match path.trim_end_matches('/').rfind('/') {
+            Some(last) if last > 0 && path.starts_with('/') => format!("…{}", &path[last..]),
+            _ => path.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 #[cfg(test)]
@@ -46,11 +89,10 @@ mod tests {
     fn infos(procs: &[(i32, &str)]) -> Vec<ProcInfo> {
         procs
             .iter()
-            .map(|&(pid, name)| ProcInfo {
+            .map(|&(pid, cmdline)| ProcInfo {
                 id: ProcId { pid, start: 1 },
                 ppid: 1,
-                name: name.to_string(),
-                cmdline: name.to_string(),
+                cmdline: cmdline.to_string(),
             })
             .collect()
     }
@@ -71,40 +113,109 @@ mod tests {
     #[test]
     fn one_killed() {
         assert_eq!(
-            lines(&rep(&[(96836, "node")], &[], &[])),
-            ["leash: killed 1 leftover process: node (96836)"]
+            lines(&rep(&[(96836, "node server.js")], &[], &[])),
+            [
+                "leash: killed 1 leftover process:",
+                "  96836  node server.js"
+            ]
         );
     }
 
     #[test]
-    fn several_killed_sorted_by_pid() {
+    fn several_killed_sorted_by_pid_and_aligned() {
         assert_eq!(
             lines(&rep(
-                &[(96839, "sleep"), (96833, "sleep"), (96836, "node")],
+                &[(10241, "sleep 2"), (987, "sleep 1"), (10240, "node a.js")],
                 &[],
                 &[]
             )),
-            ["leash: killed 3 leftover processes: sleep (96833), node (96836), sleep (96839)"]
+            [
+                "leash: killed 3 leftover processes:",
+                "    987  sleep 1",
+                "  10240  node a.js",
+                "  10241  sleep 2"
+            ]
         );
     }
 
     #[test]
-    fn many_stay_on_one_line() {
+    fn lists_five_and_counts_the_rest() {
         let k: Vec<_> = (1..=8).map(|i| (i, "w")).collect();
         assert_eq!(
             lines(&rep(&k, &[], &[])),
-            ["leash: killed 8 leftover processes: w (1), w (2), w (3), w (4), w (5), and 3 more"]
+            [
+                "leash: killed 8 leftover processes:",
+                "  1  w",
+                "  2  w",
+                "  3  w",
+                "  4  w",
+                "  5  w",
+                "  and 3 more"
+            ]
         );
     }
 
     #[test]
-    fn kept_and_stuck_lines() {
+    fn kept_and_stuck_groups() {
         assert_eq!(
-            lines(&rep(&[], &[(80000, "java")], &[(7, "rootthing"), (8, "x")])),
+            lines(&rep(
+                &[],
+                &[(80000, "java Daemon")],
+                &[(7, "rootthing"), (8, "x")]
+            )),
             [
-                "leash: kept 1 process (--keep): java (80000)",
-                "leash: could not kill 2 processes: rootthing (7), x (8)"
+                "leash: kept 1 process (--keep):",
+                "  80000  java Daemon",
+                "leash: could not kill 2 processes:",
+                "  7  rootthing",
+                "  8  x"
             ]
+        );
+    }
+
+    #[test]
+    fn absolute_paths_lose_their_directories() {
+        assert_eq!(
+            shorten("/opt/bin/node /w/node_modules/vite/bin/vite.js --port 5199"),
+            "…/node …/vite.js --port 5199"
+        );
+        assert_eq!(shorten("ls / /x /a/b/"), "ls / /x …/b/");
+    }
+
+    #[test]
+    fn each_path_in_a_list_loses_its_directories() {
+        assert_eq!(
+            shorten("java -cp /opt/a/app.jar:/opt/b/lib.jar:conf Main"),
+            "java -cp …/app.jar:…/lib.jar:conf Main"
+        );
+    }
+
+    #[test]
+    fn other_words_with_slashes_stay() {
+        let line = "node ./bin/a.js --config=/etc/a.json http://localhost:3000/x";
+        assert_eq!(shorten(line), line);
+    }
+
+    #[test]
+    fn long_lines_are_cut_by_character() {
+        let fits = "é".repeat(80);
+        assert_eq!(shorten(&fits), fits);
+        assert_eq!(shorten(&"é".repeat(81)), format!("{}…", "é".repeat(79)));
+    }
+
+    #[test]
+    fn control_characters_become_spaces() {
+        assert_eq!(
+            shorten("sh -c a\n/usr/bin/b\t\u{1b}[31mc"),
+            "sh -c a …/b  [31mc"
+        );
+    }
+
+    #[test]
+    fn padding_after_a_rewritten_title_is_dropped() {
+        assert_eq!(
+            shorten(&format!("npm run dev{}", " ".repeat(200))),
+            "npm run dev"
         );
     }
 }

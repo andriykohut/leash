@@ -42,7 +42,36 @@ fn says_what_it_killed() {
     assert_eq!(
         r.stderr.trim(),
         format!(
-            "leash: killed 1 leftover process: orphaner ({})",
+            "leash: killed 1 leftover process:\n  {}  …/orphaner leave …/p.pid",
+            read_pid(&f)
+        )
+    );
+}
+
+#[test]
+fn names_a_process_with_a_blank_command_line() {
+    let d = scratch("blank");
+    let f = d.join("p.pid");
+    // Opened for reading and writing, the fifo keeps the second bash waiting for input.
+    let script = "mkfifo \"$0\" && exec -a ' ' /bin/bash <> \"$0\"";
+    let fifo = d.join("fifo");
+    let r = leash(&[
+        "sh",
+        "-c",
+        "\"$@\"; sleep 0.5",
+        "sh",
+        ORPHANER,
+        "leave-exec",
+        f.to_str().unwrap(),
+        "/bin/bash",
+        "-c",
+        script,
+        fifo.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        r.stderr.trim(),
+        format!(
+            "leash: killed 1 leftover process:\n  {}  bash",
             read_pid(&f)
         )
     );
@@ -75,7 +104,7 @@ fn keep_spares_and_reports() {
     assert!(alive(pid));
     assert_eq!(
         r.stderr.trim(),
-        format!("leash: kept 1 process (--keep): orphaner ({pid})")
+        format!("leash: kept 1 process (--keep):\n  {pid}  …/orphaner leave …/p.pid")
     );
     kill_now(pid);
 }

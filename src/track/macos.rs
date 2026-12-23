@@ -303,39 +303,44 @@ pub(crate) fn all_pids() -> Vec<i32> {
 
 /// Describes the process `pid`, or returns `None` if it is missing or a zombie.
 ///
-/// `cmdline` is the process's arguments joined by spaces. When the kernel
-/// refuses to reveal them (other users' and protected processes), it is the
-/// process name.
+/// `cmdline` is the process's arguments joined by spaces. When they are blank
+/// or the kernel refuses to reveal them (other users' and protected
+/// processes), it is the process name.
 pub(crate) fn info(pid: i32) -> Option<ProcInfo> {
     let bsd = bsd_info(pid)?;
     let name = match c_string(&bsd.pbi_name) {
         name if name.is_empty() => c_string(&bsd.pbi_comm),
         name => name,
     };
-    let cmdline = argv(pid).map_or_else(|| name.clone(), |words| words.join(" "));
+    let cmdline = argv(pid)
+        .map(|words| words.join(" "))
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(name);
     Some(ProcInfo {
         id: ProcId {
             pid,
             start: start_token(&bsd),
         },
         ppid: bsd.pbi_ppid as i32,
-        name,
         cmdline,
     })
 }
 
 /// Extracts the arguments from a `KERN_PROCARGS2` buffer.
 ///
-/// The buffer holds a native-endian `i32` argument count, the executable path,
-/// NUL padding, that many NUL-terminated arguments, and then the environment,
-/// which is ignored. Returns `None` if the buffer is too short for the count or
+/// The buffer holds a native-endian `i32` argument count, the executable path
+/// padded with NULs to a multiple of 8 bytes, that many NUL-terminated
+/// arguments, and then the environment, which is ignored. Returns `None` if the buffer is too short for the count or
 /// holds fewer arguments than it declares.
 pub(crate) fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let (argc, rest) = buf.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
-    let rest = &rest[rest.iter().position(|&b| b == 0)?..];
-    let rest = &rest[rest.iter().position(|&b| b != 0)?..];
-    let argv: Vec<String> = rest
+    let path_len = rest.iter().position(|&b| b == 0)?;
+    // NULs beyond the padding are empty arguments. Skipping them too would
+    // take as many variables of the environment for arguments.
+    let padded_len = (path_len + 1).next_multiple_of(8);
+    let nuls = rest[path_len..].iter().position(|&b| b != 0)?;
+    let argv: Vec<String> = rest[padded_len.min(path_len + nuls)..]
         .split(|&b| b == 0)
         .take(argc)
         .map(|word| String::from_utf8_lossy(word).into_owned())
@@ -428,7 +433,7 @@ fn argv(pid: i32) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use std::ops::{Deref, DerefMut};
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command};
 
     use super::*;
@@ -469,8 +474,15 @@ mod tests {
     #[test]
     fn procargs2_extracts_argv() {
         let mut b = 3i32.to_ne_bytes().to_vec();
-        b.extend(b"/bin/sh\0\0\0\0sh\0-c\0echo hi\0PATH=/bin\0");
+        b.extend(b"/bin/zsh\0\0\0\0\0\0\0\0sh\0-c\0echo hi\0PATH=/bin\0");
         assert_eq!(parse_procargs2(&b).unwrap(), ["sh", "-c", "echo hi"]);
+    }
+
+    #[test]
+    fn procargs2_keeps_leading_empty_arguments() {
+        let mut b = 3i32.to_ne_bytes().to_vec();
+        b.extend(b"/bin/zsh\0\0\0\0\0\0\0\0\0\0-l\0PATH=/bin\0");
+        assert_eq!(parse_procargs2(&b).unwrap(), ["", "", "-l"]);
     }
 
     #[test]
@@ -483,9 +495,20 @@ mod tests {
         let c = sleeper();
         let i = info(c.id() as i32).unwrap();
         assert_eq!(i.ppid, me());
-        assert_eq!(i.name, "sleep");
         assert_eq!(i.cmdline, "/bin/sleep 30");
         assert!(i.id.start > 0);
+    }
+
+    #[test]
+    fn info_of_a_child_with_an_empty_argv0_leaves_out_the_environment() {
+        let c = Sleeper(
+            Command::new("/bin/sleep")
+                .arg0("")
+                .arg("30")
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(info(c.id() as i32).unwrap().cmdline, " 30");
     }
 
     #[test]

@@ -24,7 +24,7 @@ fn kills_detached_apple_binary() {
     assert!(gone_within(pid, Duration::from_secs(2)));
     assert_eq!(
         r.stderr.trim(),
-        format!("leash: killed 1 leftover process: sleep ({pid})")
+        format!("leash: killed 1 leftover process:\n  {pid}  …/sleep 60")
     );
 }
 
@@ -114,7 +114,7 @@ fn inherited_guard_variable_does_not_stop_tracking() {
     assert!(gone);
     assert_eq!(
         r.stderr.trim(),
-        format!("leash: killed 1 leftover process: orphaner ({pid})")
+        format!("leash: killed 1 leftover process:\n  {pid}  …/orphaner leave …/p.pid detach")
     );
 }
 
@@ -195,7 +195,7 @@ fn tracks_when_started_where_the_responsible_process_is_dead() {
     assert!(gone);
     assert_eq!(
         std::fs::read_to_string(&err).unwrap().trim(),
-        format!("leash: killed 1 leftover process: orphaner ({pid})")
+        format!("leash: killed 1 leftover process:\n  {pid}  …/orphaner leave …/p.pid detach")
     );
 }
 

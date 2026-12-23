@@ -263,11 +263,6 @@ mod tests {
         ProcInfo {
             id: ProcId { pid, start: 1 },
             ppid,
-            name: cmdline
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_string(),
             cmdline: cmdline.to_string(),
         }
     }
