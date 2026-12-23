@@ -1,7 +1,9 @@
 name: CI
 
 on:
+  # Every branch, but no tags: the release workflow tests those itself.
   push:
+    branches: ["**"]
   pull_request:
 
 jobs:
