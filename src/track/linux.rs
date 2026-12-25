@@ -168,14 +168,14 @@ fn describe(stat: Stat) -> ProcInfo {
     let text = fs::read(format!("/proc/{}/cmdline", stat.pid))
         .map(|raw| procfs::cmdline_text(&raw))
         .unwrap_or_default();
+    let blank = text.trim().is_empty();
     ProcInfo {
         id: id_of(&stat),
         ppid: stat.ppid,
-        cmdline: if text.trim().is_empty() {
-            stat.comm
-        } else {
-            text
-        },
+        // An exec clears the flag before the new command line can be read,
+        // which is blank in between.
+        exec_pending: stat.flags & libc::PF_FORKNOEXEC as u32 != 0 || blank,
+        cmdline: if blank { stat.comm } else { text },
     }
 }
 

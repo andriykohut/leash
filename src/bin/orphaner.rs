@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use libc::{SIG_DFL, SIG_IGN, SIGTERM, c_int};
 
-const USAGE: &str = "usage: orphaner hold SECONDS EXIT_CODE | hold-ignoring-term SECONDS | die SIGNAL_NUMBER | leave PIDFILE [detach] [clean-env] [ignore-term] [respawn] [leader-exits] | leave-exec PIDFILE PROGRAM [ARGS...]";
+const USAGE: &str = "usage: orphaner hold SECONDS EXIT_CODE | hold-ignoring-term SECONDS | die SIGNAL_NUMBER | leave PIDFILE [detach] [clean-env] [ignore-term] [respawn] [leader-exits] | leave-exec PIDFILE PROGRAM [ARGS...] | leave-exec-late PIDFILE PROGRAM [ARGS...]";
 
 /// The mode that `leave ... clean-env` re-executes into: `orphaner leftover PIDFILE FLAGS...`.
 const LEFTOVER: &str = "leftover";
@@ -29,6 +29,9 @@ const LEFTOVER: &str = "leftover";
 const LIFETIME: Duration = Duration::from_secs(120);
 
 const POLL: Duration = Duration::from_millis(10);
+
+/// How long a `leave-exec-late` leftover waits before it execs.
+const EXEC_DELAY: Duration = Duration::from_millis(50);
 
 /// Upper bound on the descriptors [`close_inherited_fds`] closes, for when the
 /// open-file limit is very high or unlimited.
@@ -75,6 +78,9 @@ fn main() {
         [LEFTOVER, pidfile, flags @ ..] => stay(Path::new(pidfile), &leave_flags(flags)),
         ["leave-exec", pidfile, program, args @ ..] => {
             leave_exec(Path::new(pidfile), program, args)
+        }
+        ["leave-exec-late", pidfile, program, args @ ..] => {
+            leave_exec_late(Path::new(pidfile), program, args)
         }
         _ => fail(USAGE),
     }
@@ -269,6 +275,23 @@ fn leave_exec(pidfile: &Path, program: &str, args: &[&str]) -> ! {
     }
     drop(writer);
     reader.read_to_end(&mut Vec::new()).unwrap();
+    process::exit(0)
+}
+
+/// Starts a process that writes its pid to `pidfile` and execs `program` only
+/// [`EXEC_DELAY`] later, and exits once the file exists, so before that exec.
+fn leave_exec_late(pidfile: &Path, program: &str, args: &[&str]) -> ! {
+    if fork() == 0 {
+        close_inherited_fds(&[]);
+        silence_stdio();
+        write_pid(pidfile);
+        thread::sleep(EXEC_DELAY);
+        let _ = Command::new(program).args(args).exec();
+        process::exit(1);
+    }
+    while !pidfile.exists() {
+        thread::sleep(POLL);
+    }
     process::exit(0)
 }
 
