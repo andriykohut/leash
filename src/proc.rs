@@ -22,6 +22,11 @@ pub struct ProcInfo {
     /// The full command line, which `--keep` patterns match against. The
     /// program name when the command line is blank or cannot be read.
     pub cmdline: String,
+    /// The process has not run exec since it was forked, or is in the middle of
+    /// an exec, so `cmdline` may be its parent's command line or a bare program
+    /// name. Stays true for a process that never execs. On Linux also true for
+    /// a process whose command line is blank.
+    pub exec_pending: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

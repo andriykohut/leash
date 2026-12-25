@@ -1,5 +1,6 @@
 mod common;
 use common::*;
+use std::os::unix::fs::PermissionsExt;
 
 /// Runs `leash [leash_args] orphaner leave <pidfile> [flags]` and returns the
 /// run with the pidfile the leftover writes.
@@ -107,6 +108,55 @@ fn keep_spares_and_reports() {
         format!("leash: kept 1 process (--keep):\n  {pid}  …/orphaner leave …/p.pid")
     );
     kill_now(pid);
+}
+
+#[test]
+fn keep_does_not_match_the_parents_command_line_before_an_exec() {
+    let f = scratch("keep-late-victim").join("p.pid");
+    let r = leash(&[
+        "--keep",
+        "leave-exec-late",
+        ORPHANER,
+        "leave-exec-late",
+        f.to_str().unwrap(),
+        "/bin/sleep",
+        "60",
+    ]);
+    let pid = read_pid(&f);
+    let gone = gone_within(pid, Duration::from_secs(2));
+    if !gone {
+        kill_now(pid);
+    }
+    assert!(gone, "leash said: {}", r.stderr);
+    assert_eq!(
+        r.stderr.trim(),
+        format!("leash: killed 1 leftover process:\n  {pid}  …/sleep 60")
+    );
+}
+
+#[test]
+fn keep_matches_the_command_line_after_a_late_exec() {
+    let d = scratch("keep-late-keeper");
+    let f = d.join("p.pid");
+    // The kernel puts the interpreter in front of the script's path, so the
+    // pattern is in no command line until the exec.
+    let script = d.join("srv");
+    std::fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = leash(&[
+        "--keep",
+        &format!("/bin/sh {}", script.display()),
+        ORPHANER,
+        "leave-exec-late",
+        f.to_str().unwrap(),
+        script.to_str().unwrap(),
+    ]);
+    let pid = read_pid(&f);
+    let kept = alive(pid);
+    if kept {
+        kill_now(pid);
+    }
+    assert!(kept, "leash said: {}", r.stderr);
 }
 
 #[test]

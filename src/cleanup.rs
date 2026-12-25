@@ -19,6 +19,10 @@ pub const MAX_ROUNDS: usize = 5;
 /// How long a process gets to die after SIGKILL before the next round retries it.
 const KILL_WAIT: Duration = Duration::from_secs(1);
 
+/// How long `--keep` waits for a pending exec before it judges the process by
+/// the command line it has. Bounded because a process may fork and never exec.
+const EXEC_WAIT: Duration = Duration::from_millis(250);
+
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub struct Report {
@@ -37,6 +41,9 @@ pub struct Report {
 /// process still listed afterwards is reported as stuck. A process that refuses
 /// a signal is reported as stuck at once and not waited for. `hurry` returns
 /// true once the user has interrupted again; the grace wait is then skipped.
+///
+/// With `keep` patterns, a leftover that is about to exec is given up to
+/// [`EXEC_WAIT`], once, to get its own command line before it is judged.
 pub fn cleanup(
     sys: &dyn System,
     keep: &[String],
@@ -45,9 +52,10 @@ pub fn cleanup(
 ) -> Report {
     let mut killed = Vec::new();
     let mut stuck: Vec<ProcInfo> = Vec::new();
+    let mut waited = HashSet::new();
 
     for _ in 0..MAX_ROUNDS {
-        let all = sys.leftovers();
+        let all = settled_leftovers(sys, keep, &mut waited);
         let spared = kept_ids(&all, keep);
         let targets: Vec<ProcInfo> = all
             .into_iter()
@@ -67,7 +75,7 @@ pub fn cleanup(
         killed.extend(sent_kill.into_iter().filter(|p| !sys.is_alive(p.id)));
     }
 
-    let all = sys.leftovers();
+    let all = settled_leftovers(sys, keep, &mut waited);
     let spared = kept_ids(&all, keep);
     let mut kept = Vec::new();
     for p in all {
@@ -82,6 +90,32 @@ pub fn cleanup(
         kept,
         stuck,
     }
+}
+
+/// The current leftovers, collected again until none has an exec pending or
+/// [`EXEC_WAIT`] has passed. Processes in `waited` are not waited for, and those
+/// whose exec is still pending at the end are added to it. Without `keep`
+/// patterns no command line is matched, so nothing is waited for.
+fn settled_leftovers(
+    sys: &dyn System,
+    keep: &[String],
+    waited: &mut HashSet<ProcId>,
+) -> Vec<ProcInfo> {
+    let mut all = sys.leftovers();
+    if keep.is_empty() {
+        return all;
+    }
+    let deadline = Instant::now() + EXEC_WAIT;
+    while all
+        .iter()
+        .any(|p| p.exec_pending && !waited.contains(&p.id))
+        && Instant::now() < deadline
+    {
+        thread::sleep(POLL_INTERVAL);
+        all = sys.leftovers();
+    }
+    waited.extend(all.iter().filter(|p| p.exec_pending).map(|p| p.id));
+    all
 }
 
 /// Ids spared by `--keep`: every process whose command line contains a pattern,
@@ -166,6 +200,9 @@ mod tests {
         Denied,
         /// Listed by the first `leftovers` call only, and gone from then on.
         AlreadyGone,
+        /// Dies on any signal. Has an exec pending for this many `leftovers`
+        /// calls, and has the given command line from then on.
+        Execs(u32, &'static str),
         /// Dies on any signal, then starts a replacement that respawns one
         /// time fewer; `Respawns(0)` just dies.
         Respawns(u32),
@@ -220,8 +257,14 @@ mod tests {
                 .map(|p| p.info.clone())
                 .collect();
             for p in procs.iter_mut() {
-                if matches!(p.behavior, AlreadyGone) {
-                    p.alive = false;
+                match p.behavior {
+                    AlreadyGone => p.alive = false,
+                    Execs(1, cmdline) => {
+                        p.info = proc(p.info.id.pid, p.info.ppid, cmdline);
+                        p.behavior = DiesOnTerm;
+                    }
+                    Execs(n, cmdline) => p.behavior = Execs(n - 1, cmdline),
+                    _ => {}
                 }
             }
             listed
@@ -235,7 +278,7 @@ mod tests {
             let dies = match target.behavior {
                 Denied => return SignalOutcome::Denied,
                 DiesOnKill => signal == SIGKILL,
-                DiesOnTerm | AlreadyGone | Respawns(_) => true,
+                DiesOnTerm | AlreadyGone | Execs(..) | Respawns(_) => true,
             };
             self.sent.borrow_mut().push((id.pid, signal));
             if dies {
@@ -264,6 +307,14 @@ mod tests {
             id: ProcId { pid, start: 1 },
             ppid,
             cmdline: cmdline.to_string(),
+            exec_pending: false,
+        }
+    }
+
+    fn forked(pid: i32, cmdline: &str) -> ProcInfo {
+        ProcInfo {
+            exec_pending: true,
+            ..proc(pid, 1, cmdline)
         }
     }
 
@@ -355,6 +406,36 @@ mod tests {
         let r = cleanup(&f, &["GradleDaemon".into()], Duration::from_secs(1), NEVER);
         assert_eq!(pids(&r.kept), [10, 11]);
         assert_eq!(pids(&r.killed), [12]);
+    }
+
+    #[test]
+    fn keep_waits_for_a_pending_exec() {
+        let f = Fake::new(vec![
+            (forked(10, "sh"), Execs(2, "srv --port 1")),
+            (forked(11, "sh -c srv --port 1 & job"), Execs(2, "job")),
+        ]);
+        let r = cleanup(&f, &["srv".into()], Duration::from_secs(1), NEVER);
+        assert_eq!(pids(&r.kept), [10]);
+        assert_eq!(pids(&r.killed), [11]);
+        assert!(r.stuck.is_empty());
+    }
+
+    #[test]
+    fn keep_waits_only_once_for_a_process_that_never_execs() {
+        let f = Fake::new(vec![(forked(10, "python srv.py"), DiesOnTerm)]);
+        let t = Instant::now();
+        let r = cleanup(&f, &["srv.py".into()], Duration::from_secs(1), NEVER);
+        assert!(t.elapsed() >= EXEC_WAIT && t.elapsed() < EXEC_WAIT * 2);
+        assert_eq!(pids(&r.kept), [10]);
+    }
+
+    #[test]
+    fn without_keep_a_pending_exec_is_not_waited_for() {
+        let f = Fake::new(vec![(forked(10, "sh"), DiesOnTerm)]);
+        let t = Instant::now();
+        let r = cleanup(&f, &[], Duration::from_secs(1), NEVER);
+        assert!(t.elapsed() < EXEC_WAIT);
+        assert_eq!(pids(&r.killed), [10]);
     }
 
     #[test]

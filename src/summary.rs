@@ -93,6 +93,7 @@ mod tests {
                 id: ProcId { pid, start: 1 },
                 ppid: 1,
                 cmdline: cmdline.to_string(),
+                exec_pending: false,
             })
             .collect()
     }

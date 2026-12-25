@@ -9,6 +9,8 @@ pub(crate) struct Stat {
     pub comm: String,
     pub state: char,
     pub ppid: i32,
+    /// The kernel's `PF_*` flags.
+    pub flags: u32,
     /// When the process started, in clock ticks after boot.
     pub starttime: u64,
 }
@@ -26,6 +28,7 @@ pub(crate) fn parse_stat(line: &str) -> Option<Stat> {
         comm: comm.to_owned(),
         state: fields.first()?.chars().next()?,
         ppid: fields.get(1)?.parse().ok()?,
+        flags: fields.get(6)?.parse().ok()?,
         starttime: fields.get(19)?.parse().ok()?,
     })
 }
@@ -65,6 +68,7 @@ mod tests {
             (s.pid, s.comm.as_str(), s.state, s.ppid, s.starttime),
             (4242, "node", 'S', 4000, 987654)
         );
+        assert_eq!(s.flags, 4194304);
     }
 
     #[test]

@@ -37,6 +37,10 @@ use libc::{c_char, c_int, c_short, c_void, posix_spawnattr_t};
 use super::{NO_TRACKING_WARNING, NoTracking, send_checked};
 use crate::proc::{ProcId, ProcInfo, SignalOutcome, System};
 
+/// Set in `pbi_flags` once a process has called exec; a fork starts without
+/// it. From `<sys/proc_info.h>`; the `libc` crate does not define it.
+const PROC_FLAG_EXEC: u32 = 0x4000;
+
 /// The two undocumented libSystem calls behind responsible-process tracking.
 pub(crate) struct Responsibility {
     /// `responsibility_get_pid_responsible_for_pid`
@@ -312,7 +316,10 @@ pub(crate) fn info(pid: i32) -> Option<ProcInfo> {
         name if name.is_empty() => c_string(&bsd.pbi_comm),
         name => name,
     };
-    let cmdline = argv(pid)
+    let argv = argv(pid);
+    // The kernel also refuses the arguments of a process that is in the middle of an exec.
+    let exec_pending = bsd.pbi_flags & PROC_FLAG_EXEC == 0 || argv.is_none();
+    let cmdline = argv
         .map(|words| words.join(" "))
         .filter(|text| !text.trim().is_empty())
         .unwrap_or(name);
@@ -323,6 +330,7 @@ pub(crate) fn info(pid: i32) -> Option<ProcInfo> {
         },
         ppid: bsd.pbi_ppid as i32,
         cmdline,
+        exec_pending,
     })
 }
 
