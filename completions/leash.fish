@@ -14,7 +14,7 @@ function __leash_no_subcommand
                 return 1
             case --keep --grace --completions
                 set expect_value 1
-            case '--keep=*' '--grace=*' '--completions=*' --quiet --help --version '-*'
+            case '--keep=*' '--grace=*' '--completions=*' --interactive --quiet --help --version '-*'
                 continue
             case '*'
                 return 1
@@ -45,7 +45,7 @@ function __leash_complete_command
                 set in_cmd 1
             case --keep --grace --completions
                 set expect_value 1
-            case '--keep=*' '--grace=*' '--completions=*' --quiet --help --version '-*'
+            case '--keep=*' '--grace=*' '--completions=*' --interactive --quiet --help --version '-*'
                 continue
             case '*'
                 set in_cmd 1
@@ -71,6 +71,7 @@ end
 complete -c leash -f
 complete -c leash -n __leash_no_subcommand -l keep -x -d 'Spare leftover processes matching PATTERN'
 complete -c leash -n __leash_no_subcommand -l grace -x -d 'Seconds between SIGTERM and SIGKILL'
+complete -c leash -n __leash_no_subcommand -l interactive -d 'Choose what to kill and what to keep'
 complete -c leash -n __leash_no_subcommand -l quiet -d 'Do not print the summary'
 complete -c leash -n __leash_no_subcommand -l completions -x -a 'bash zsh fish' -d 'Print shell completion script and exit'
 complete -c leash -n __leash_no_subcommand -l help -d 'Print this help and exit'

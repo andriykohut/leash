@@ -161,6 +161,7 @@ unset -f _init_completion _command_offset
     for flag in [
         "--keep",
         "--grace",
+        "--interactive",
         "--quiet",
         "--completions",
         "--help",
@@ -211,6 +212,10 @@ unset -f _init_completion _command_offset
     assert!(
         !after_dd.split_whitespace().any(|w| w == "--quiet"),
         "after -- should not suggest --quiet: {after_dd}"
+    );
+    assert!(
+        !after_dd.split_whitespace().any(|w| w == "--interactive"),
+        "after -- should not suggest --interactive: {after_dd}"
     );
 
     let cmd_fallback = get("cmd_fallback");
@@ -445,6 +450,7 @@ _run_one() {{
 }}
 _run_all_tests() {{
     _run_one opt_quiet "leash --q"
+    _run_one opt_interactive "leash --i"
     _run_one comp_shells "leash --completions "
     _run_one keep_val "leash --keep "
     _run_one after_dd "leash -- --q"
@@ -517,6 +523,11 @@ zpty -d ztest
             opt_quiet.iter().any(|m| m == "--quiet"),
             "zsh ({mode}): expected --quiet in {opt_quiet:?}"
         );
+        let opt_interactive = section("opt_interactive");
+        assert!(
+            opt_interactive.iter().any(|m| m == "--interactive"),
+            "zsh ({mode}): expected --interactive in {opt_interactive:?}"
+        );
 
         let comp_shells = section("comp_shells");
         for sh in ["bash", "zsh", "fish"] {
@@ -540,7 +551,13 @@ zpty -d ztest
 
         for case_label in ["delegate_git", "delegate_git_eq", "delegate_git_dd"] {
             let matches = section(case_label);
-            for flag in ["--quiet", "--keep", "--grace", "--completions"] {
+            for flag in [
+                "--interactive",
+                "--quiet",
+                "--keep",
+                "--grace",
+                "--completions",
+            ] {
                 assert!(
                     !matches.iter().any(|m| m == flag),
                     "zsh ({mode}, {case_label}): delegated git leaked {flag}: {matches:?}"
@@ -617,6 +634,7 @@ fn fish_script_has_valid_structure_and_behavior() {
     };
 
     assert!(complete("leash --q").contains("--quiet"));
+    assert!(complete("leash --i").contains("--interactive"));
     let shells = complete("leash --completions ");
     for sh in ["bash", "zsh", "fish"] {
         assert!(shells.contains(sh), "missing {sh} in fish completions: {shells}");
@@ -625,8 +643,8 @@ fn fish_script_has_valid_structure_and_behavior() {
         !complete("leash --keep ").contains("sentinel_file.txt"),
         "fish --keep leaked filename"
     );
-    let after_git = complete("leash --quiet git --");
-    for flag in ["--quiet", "--keep", "--grace"] {
+    let after_git = complete("leash --interactive git --");
+    for flag in ["--interactive", "--quiet", "--keep", "--grace"] {
         assert!(
             !after_git.contains(flag),
             "fish leaked {flag} after git: {after_git}"

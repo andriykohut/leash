@@ -39,6 +39,7 @@ returns: `leash sh -c 'server &'` kills the server at once.
 - `--keep PATTERN`: spare leftovers whose command line contains PATTERN,
   for example `--keep GradleDaemon`. Repeatable.
 - `--grace SECONDS`: time between SIGTERM and SIGKILL (default 5).
+- `--interactive`: do not use it. It waits for a person to choose what to keep.
 - `--quiet`: no summary. Use it when arguments contain secrets, because the
   summary shows command lines. It also hides what could not be killed.
 

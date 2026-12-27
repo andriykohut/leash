@@ -129,7 +129,8 @@ curl -fsSL https://raw.githubusercontent.com/andriykohut/leash/main/skills/leash
 ## Usage
 
 ```
-leash [--keep PATTERN]... [--grace SECONDS] [--quiet] [--] COMMAND [ARGS...]
+leash [--keep PATTERN]... [--grace SECONDS] [--interactive] [--quiet] [--]
+      COMMAND [ARGS...]
 leash --completions SHELL
 ```
 
@@ -139,6 +140,8 @@ leash --completions SHELL
 - `--grace SECONDS` is how long leftovers get to exit after SIGTERM before
   they get SIGKILL, and how long the command gets after `leash` passes on
   SIGTERM or SIGHUP to it. Decimals are accepted. Default: 5.
+- `--interactive` lets you choose what to kill and what to keep when the command
+  ends (see Choosing what to keep).
 - `--quiet` does not print the summary.
 - `--completions SHELL` prints the shell completion script (`bash`, `zsh`, or
   `fish`) and exits.
@@ -178,6 +181,49 @@ Signals:
 - A second interrupt while `leash` waits out the grace period skips the wait
   and kills at once.
 
+## Choosing what to keep
+
+`--keep` has to be given before the run. With `--interactive`, `leash` shows what
+is still running when the command ends, and you choose:
+
+```
+
+  ./e2e.py ended with status 1
+  7 processes are still running
+
+  ✕ kill    node …/vite.js --port 5199                             96833    2m
+            ╰╴…/esbuild --service --ping                           96834
+❯ ● keep    postgres -D ./data                                     96836    2m
+            ├╴postgres: checkpointer                               96840
+            ╰╴postgres: walwriter                                  96841
+  ✕ kill    redis-server *:6379                                    96851    2m
+  ✕ kill    sleep 300                                              96870   12s
+
+
+  ↑↓ j/k move    space kill/keep    a all    enter confirm      4 kill  3 keep
+```
+
+- `↑` and `↓`, or `k` and `j`, move. `space` switches between kill and keep, `a`
+  keeps everything or, if everything is kept, kills everything. `Enter`
+  confirms.
+- Everything starts as `kill`, except what a `--keep` pattern matches. Both can
+  be switched.
+- A process and the processes attached to it are kept or killed together.
+- The list follows the processes: those that exit disappear, new ones appear.
+  When none is left, the list closes.
+- `Ctrl-C` closes the list too. However it is closed, also by SIGTERM or by
+  closing the terminal, what the screen shows is what happens: `keep` stays and
+  `kill` is killed.
+- If nothing is left running, `leash` does not ask. If something is, but there is
+  no terminal to ask on, as in CI or in the background, it prints
+  `leash: warning: no terminal to ask on; cleaning up without asking` and does
+  what it does without `--interactive`.
+
+The leftovers go on running, and holding their ports, until you confirm. What they
+print to the terminal while the list is open is lost when it closes, and one that
+reads from the terminal can swallow keys. A process you keep is on its own: a
+later `leash` does not find it.
+
 ## What it prints
 
 When something was killed, kept or could not be killed, `leash` prints a
@@ -193,6 +239,8 @@ leash: kept 1 process (--keep):
 leash: could not kill 1 process:
   96841  rootthing
 ```
+
+With `--interactive` the second heading is `kept 1 process:`.
 
 Each process has a line with its pid and command line, sorted by pid. After
 five, a last line says `and N more`. Nothing is printed when no leftover was
@@ -322,8 +370,9 @@ leash: warning: cannot read /proc; leftovers may still be running
 
 1. Was it started through `open`, `brew services`, `systemd-run` or Docker?
    Those are not attributed to the command; see Known gaps.
-2. Does the summary show it under `kept`? A `--keep` pattern matched its
-   command line (or the command line of a process it is attached to).
+2. Does the summary show it under `kept`? You kept it with `--interactive`, or a
+   `--keep` pattern matched its command line (or the command line of a process
+   it is attached to).
 3. Does the summary show it under `could not kill`? `leash` is not allowed to
    signal it, usually because it runs as another user. Stop it yourself, for
    example with `sudo kill`.
@@ -332,7 +381,8 @@ leash: warning: cannot read /proc; leftovers may still be running
 
 **`leash` killed something you wanted to keep.** Add `--keep PATTERN`, where
 the pattern is part of that process's command line. Copy it from the summary,
-without any `…`, or from `ps -o args`.
+without any `…`, or from `ps -o args`. Or run with `--interactive` and choose when
+the command has ended.
 
 **No summary.** Either `leash` found nothing left, or `--quiet` was given.
 A process `leash` cannot see (see Known gaps) is never listed.
