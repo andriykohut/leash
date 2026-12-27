@@ -3,6 +3,8 @@
 //! These functions only parse text and walk data, without touching `/proc`
 //! themselves, so they are tested on every platform.
 
+use std::time::Duration;
+
 /// The fields of one `/proc/<pid>/stat` line that `leash` uses.
 pub(crate) struct Stat {
     pub pid: i32,
@@ -31,6 +33,14 @@ pub(crate) fn parse_stat(line: &str) -> Option<Stat> {
         flags: fields.get(6)?.parse().ok()?,
         starttime: fields.get(19)?.parse().ok()?,
     })
+}
+
+/// The time since a process started, given its `starttime` in clock ticks and
+/// the time since boot. Zero if it starts after `since_boot`.
+pub(crate) fn age(starttime: u64, ticks_per_second: u64, since_boot: Duration) -> Duration {
+    since_boot.saturating_sub(Duration::from_micros(
+        starttime * 1_000_000 / ticks_per_second,
+    ))
 }
 
 /// The text of `/proc/<pid>/cmdline`: NUL separators become single spaces,
@@ -85,6 +95,13 @@ mod tests {
     fn rejects_truncated_lines() {
         assert!(parse_stat("12 (x) S 1").is_none());
         assert!(parse_stat("").is_none());
+    }
+
+    #[test]
+    fn age_counts_from_the_start_tick() {
+        let since_boot = Duration::from_secs(15);
+        assert_eq!(age(1_000, 100, since_boot), Duration::from_secs(5));
+        assert_eq!(age(2_000, 100, since_boot), Duration::ZERO);
     }
 
     #[test]

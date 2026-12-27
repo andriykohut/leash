@@ -8,7 +8,8 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 pub const USAGE: &str = "\
-Usage: leash [--keep PATTERN]... [--grace SECONDS] [--quiet] [--] COMMAND [ARGS...]
+Usage: leash [--keep PATTERN]... [--grace SECONDS] [--interactive] [--quiet] [--]
+             COMMAND [ARGS...]
        leash --completions SHELL
 
 Run COMMAND and, when it ends, terminate every process it started.
@@ -19,6 +20,7 @@ Options:
   --grace SECONDS      How long leftovers get to exit after SIGTERM before SIGKILL,
                        and how long the command gets after leash passes on SIGTERM
                        or SIGHUP to it. Decimals are accepted. Default: 5.
+  --interactive        When COMMAND ends, choose what to kill and what to keep.
   --quiet              Do not print the summary.
   --completions SHELL  Print shell completion script (bash, zsh, fish) and exit.
   --help               Print this help and exit.
@@ -50,6 +52,8 @@ pub struct Config {
     pub keep: Vec<String>,
     /// Time leftovers get to exit after SIGTERM before they are sent SIGKILL.
     pub grace: Duration,
+    /// Let the user choose which leftovers to spare.
+    pub interactive: bool,
     /// Suppress the summary.
     pub quiet: bool,
     /// The command and its arguments. Never empty.
@@ -76,6 +80,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, UsageEr
     let mut args = args.into_iter();
     let mut keep = Vec::new();
     let mut grace = DEFAULT_GRACE;
+    let mut interactive = false;
     let mut quiet = false;
     let mut command = Vec::new();
 
@@ -91,6 +96,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, UsageEr
             "--" => break,
             "--help" => return Ok(Parsed::Help),
             "--version" => return Ok(Parsed::Version),
+            "--interactive" => interactive = true,
             "--quiet" => quiet = true,
             _ => {
                 let (name, inline) = match option.split_once('=') {
@@ -144,6 +150,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, UsageEr
     Ok(Parsed::Run(Config {
         keep,
         grace,
+        interactive,
         quiet,
         command,
     }))
@@ -183,7 +190,7 @@ mod tests {
         let c = cfg(&["echo", "hi"]);
         assert_eq!(c.grace, Duration::from_secs(5));
         assert!(c.keep.is_empty());
-        assert!(!c.quiet);
+        assert!(!c.quiet && !c.interactive);
         assert_eq!(c.command, ["echo", "hi"]);
     }
     #[test]
@@ -217,6 +224,11 @@ mod tests {
     #[test]
     fn quiet_flag() {
         assert!(cfg(&["--quiet", "x"]).quiet);
+    }
+    #[test]
+    fn interactive_flag() {
+        assert!(cfg(&["--interactive", "x"]).interactive);
+        assert!(!cfg(&["x", "--interactive"]).interactive);
     }
     #[test]
     fn help_and_version() {

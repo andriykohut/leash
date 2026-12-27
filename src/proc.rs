@@ -5,6 +5,8 @@
 //! safely. The cleanup loop sees them only through [`System`], which keeps the
 //! loop testable with a scripted fake.
 
+use std::time::Duration;
+
 /// Identifies one process across pid reuse: the kernel recycles pids, so a pid
 /// is paired with the process's start time.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -27,6 +29,8 @@ pub struct ProcInfo {
     /// name. Stays true for a process that never execs. On Linux also true for
     /// a process whose command line is blank.
     pub exec_pending: bool,
+    /// Time since the process started. Zero if the clock was set back to before that.
+    pub age: Duration,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -1,16 +1,20 @@
 mod cleanup;
 mod cli;
 mod exit;
+mod picker;
 mod proc;
 mod run;
 mod summary;
+mod terminal;
 mod track;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use cleanup::Choices;
 use cli::{Config, Parsed, USAGE, UsageError};
 use run::SpawnError;
+use terminal::Terminal;
 
 fn main() -> ExitCode {
     match cli::parse(std::env::args_os().skip(1)) {
@@ -53,13 +57,20 @@ fn supervise(config: Config) -> ExitCode {
         }
     };
 
+    let (choices, terminal) = if config.interactive {
+        picker::pick(&*system, &config.command, &end, &config.keep)
+    } else {
+        (Choices::default(), None)
+    };
+    // Read after the picker, so that a signal that closed it does not also cut
+    // the grace period short.
     let seen = run::interrupts();
-    let report = cleanup::cleanup(&*system, &config.keep, config.grace, &|| {
-        run::interrupts() > seen
-    });
+    let hurry = || run::interrupts() > seen || terminal.as_ref().is_some_and(Terminal::interrupted);
+    let report = cleanup::cleanup(&*system, &config.keep, &choices, config.grace, &hurry);
+    drop(terminal);
     if !config.quiet {
         let mut stderr = io::stderr().lock();
-        for line in summary::lines(&report) {
+        for line in summary::lines(&report, config.interactive) {
             // A closed or broken stderr must not change how `leash` ends.
             let _ = writeln!(stderr, "{line}");
         }

@@ -29,7 +29,7 @@ _leash() {
                     i=$((i + 2))
                 fi
                 ;;
-            --keep=*|--grace=*|--completions=*|--quiet|--help|--version)
+            --keep=*|--grace=*|--completions=*|--interactive|--quiet|--help|--version)
                 i=$((i + 1))
                 ;;
             -*)
@@ -92,7 +92,7 @@ _leash() {
                 return 0
                 ;;
             -*)
-                COMPREPLY=($(compgen -W "--keep --grace --quiet --completions --help --version --" -- "$cur" || true))
+                COMPREPLY=($(compgen -W "--keep --grace --interactive --quiet --completions --help --version --" -- "$cur" || true))
                 return 0
                 ;;
         esac
