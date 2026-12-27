@@ -25,16 +25,26 @@ const EXEC_WAIT: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// What the user decided about single processes. No process is in both sets.
+#[derive(Default)]
+pub struct Choices {
+    /// Spared, together with the processes attached to them.
+    pub keep: HashSet<ProcId>,
+    /// Terminated, whatever `--keep` or a kept parent says.
+    pub kill: HashSet<ProcId>,
+}
+
 pub struct Report {
     /// Processes that were signalled and are gone, or that exited before they could be.
     pub killed: Vec<ProcInfo>,
-    /// Processes spared by `--keep`, as of the final collection.
+    /// Processes spared by a choice or by `--keep`, as of the final collection.
     pub kept: Vec<ProcInfo>,
     /// Processes that could not be signalled, or that survived every round. Each appears once.
     pub stuck: Vec<ProcInfo>,
 }
 
-/// Terminates every leftover that `keep` does not spare and reports what became of each.
+/// Terminates every leftover that neither `choices` nor `keep` spares and
+/// reports what became of each. A choice beats a `keep` pattern.
 ///
 /// Each round sends SIGTERM, waits up to `grace`, then sends SIGKILL to the
 /// survivors and waits up to one second. At most [`MAX_ROUNDS`] rounds run; a
@@ -47,6 +57,7 @@ pub struct Report {
 pub fn cleanup(
     sys: &dyn System,
     keep: &[String],
+    choices: &Choices,
     grace: Duration,
     hurry: &dyn Fn() -> bool,
 ) -> Report {
@@ -56,7 +67,7 @@ pub fn cleanup(
 
     for _ in 0..MAX_ROUNDS {
         let all = settled_leftovers(sys, keep, &mut waited);
-        let spared = kept_ids(&all, keep);
+        let spared = kept_ids(&all, keep, choices);
         let targets: Vec<ProcInfo> = all
             .into_iter()
             .filter(|p| !spared.contains(&p.id) && !stuck.iter().any(|s| s.id == p.id))
@@ -76,7 +87,7 @@ pub fn cleanup(
     }
 
     let all = settled_leftovers(sys, keep, &mut waited);
-    let spared = kept_ids(&all, keep);
+    let spared = kept_ids(&all, keep, choices);
     let mut kept = Vec::new();
     for p in all {
         if spared.contains(&p.id) {
@@ -118,15 +129,18 @@ fn settled_leftovers(
     all
 }
 
-/// Ids spared by `--keep`: every process whose command line contains a pattern,
-/// plus every process in `all` whose parent chain within `all` reaches one.
-pub fn kept_ids(all: &[ProcInfo], patterns: &[String]) -> HashSet<ProcId> {
-    let mut kept: HashSet<ProcId> = all
-        .iter()
+/// Ids that are spared: every process in `choices.keep` or whose command line
+/// contains a pattern, plus every process in `all` whose parent chain within
+/// `all` reaches one. A process in `choices.kill` is never spared, and ends the
+/// chain.
+pub fn kept_ids(all: &[ProcInfo], patterns: &[String], choices: &Choices) -> HashSet<ProcId> {
+    let may_live = || all.iter().filter(|p| !choices.kill.contains(&p.id));
+    let mut kept: HashSet<ProcId> = may_live()
         .filter(|p| {
-            patterns
-                .iter()
-                .any(|pattern| p.cmdline.contains(pattern.as_str()))
+            choices.keep.contains(&p.id)
+                || patterns
+                    .iter()
+                    .any(|pattern| p.cmdline.contains(pattern.as_str()))
         })
         .map(|p| p.id)
         .collect();
@@ -138,7 +152,7 @@ pub fn kept_ids(all: &[ProcInfo], patterns: &[String]) -> HashSet<ProcId> {
             .map(|p| p.id.pid)
             .collect();
         kept.extend(
-            all.iter()
+            may_live()
                 .filter(|p| kept_pids.contains(&p.ppid))
                 .map(|p| p.id),
         );
@@ -318,6 +332,14 @@ mod tests {
         }
     }
 
+    fn choose(keep: &[i32], kill: &[i32]) -> Choices {
+        let ids = |pids: &[i32]| pids.iter().map(|&pid| ProcId { pid, start: 1 }).collect();
+        Choices {
+            keep: ids(keep),
+            kill: ids(kill),
+        }
+    }
+
     fn pids(v: &[ProcInfo]) -> Vec<i32> {
         let mut p: Vec<_> = v.iter().map(|x| x.id.pid).collect();
         p.sort();
@@ -330,7 +352,7 @@ mod tests {
             (proc(10, 1, "node a"), DiesOnTerm),
             (proc(11, 10, "sleep 9"), DiesOnTerm),
         ]);
-        let r = cleanup(&f, &[], Duration::from_secs(5), NEVER);
+        let r = cleanup(&f, &[], &Choices::default(), Duration::from_secs(5), NEVER);
         assert_eq!(pids(&r.killed), [10, 11]);
         assert!(r.kept.is_empty() && r.stuck.is_empty());
         assert_eq!(f.signals_sent(), [(10, SIGTERM), (11, SIGTERM)]);
@@ -340,7 +362,13 @@ mod tests {
     fn escalates_to_kill_after_grace() {
         let f = Fake::new(vec![(proc(10, 1, "stubborn"), DiesOnKill)]);
         let t = Instant::now();
-        let r = cleanup(&f, &[], Duration::from_millis(200), NEVER);
+        let r = cleanup(
+            &f,
+            &[],
+            &Choices::default(),
+            Duration::from_millis(200),
+            NEVER,
+        );
         assert!(t.elapsed() >= Duration::from_millis(200));
         assert_eq!(pids(&r.killed), [10]);
         assert_eq!(f.signals_sent(), [(10, SIGTERM), (10, SIGKILL)]);
@@ -350,7 +378,7 @@ mod tests {
     fn zero_grace_kills_at_once() {
         let f = Fake::new(vec![(proc(10, 1, "stubborn"), DiesOnKill)]);
         let t = Instant::now();
-        cleanup(&f, &[], Duration::ZERO, NEVER);
+        cleanup(&f, &[], &Choices::default(), Duration::ZERO, NEVER);
         assert!(t.elapsed() < Duration::from_millis(500));
     }
 
@@ -358,14 +386,20 @@ mod tests {
     fn hurry_skips_the_grace_wait() {
         let f = Fake::new(vec![(proc(10, 1, "stubborn"), DiesOnKill)]);
         let t = Instant::now();
-        cleanup(&f, &[], Duration::from_secs(30), &|| true);
+        cleanup(
+            &f,
+            &[],
+            &Choices::default(),
+            Duration::from_secs(30),
+            &|| true,
+        );
         assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
     fn follows_respawns_until_none_are_left() {
         let f = Fake::new(vec![(proc(10, 1, "phoenix"), Respawns(2))]);
-        let r = cleanup(&f, &[], Duration::from_secs(1), NEVER);
+        let r = cleanup(&f, &[], &Choices::default(), Duration::from_secs(1), NEVER);
         assert_eq!(r.killed.len(), 3);
         assert!(r.stuck.is_empty());
     }
@@ -373,7 +407,7 @@ mod tests {
     #[test]
     fn gives_up_after_max_rounds() {
         let f = Fake::new(vec![(proc(10, 1, "hydra"), Respawns(100))]);
-        let r = cleanup(&f, &[], Duration::ZERO, NEVER);
+        let r = cleanup(&f, &[], &Choices::default(), Duration::ZERO, NEVER);
         assert_eq!(r.killed.len(), MAX_ROUNDS);
         assert_eq!(r.stuck.len(), 1);
     }
@@ -381,7 +415,7 @@ mod tests {
     #[test]
     fn gone_before_signalling_counts_as_cleaned() {
         let f = Fake::new(vec![(proc(10, 1, "quick"), AlreadyGone)]);
-        let r = cleanup(&f, &[], Duration::from_secs(5), NEVER);
+        let r = cleanup(&f, &[], &Choices::default(), Duration::from_secs(5), NEVER);
         assert_eq!(pids(&r.killed), [10]);
         assert!(r.stuck.is_empty());
     }
@@ -390,7 +424,7 @@ mod tests {
     fn denied_is_reported_without_waiting() {
         let f = Fake::new(vec![(proc(10, 1, "rootthing"), Denied)]);
         let t = Instant::now();
-        let r = cleanup(&f, &[], Duration::from_secs(30), NEVER);
+        let r = cleanup(&f, &[], &Choices::default(), Duration::from_secs(30), NEVER);
         assert!(t.elapsed() < Duration::from_secs(2));
         assert_eq!(pids(&r.stuck), [10]);
         assert!(r.killed.is_empty());
@@ -403,7 +437,13 @@ mod tests {
             (proc(11, 10, "java worker"), DiesOnTerm),
             (proc(12, 1, "node srv"), DiesOnTerm),
         ]);
-        let r = cleanup(&f, &["GradleDaemon".into()], Duration::from_secs(1), NEVER);
+        let r = cleanup(
+            &f,
+            &["GradleDaemon".into()],
+            &Choices::default(),
+            Duration::from_secs(1),
+            NEVER,
+        );
         assert_eq!(pids(&r.kept), [10, 11]);
         assert_eq!(pids(&r.killed), [12]);
     }
@@ -414,7 +454,13 @@ mod tests {
             (forked(10, "sh"), Execs(2, "srv --port 1")),
             (forked(11, "sh -c srv --port 1 & job"), Execs(2, "job")),
         ]);
-        let r = cleanup(&f, &["srv".into()], Duration::from_secs(1), NEVER);
+        let r = cleanup(
+            &f,
+            &["srv".into()],
+            &Choices::default(),
+            Duration::from_secs(1),
+            NEVER,
+        );
         assert_eq!(pids(&r.kept), [10]);
         assert_eq!(pids(&r.killed), [11]);
         assert!(r.stuck.is_empty());
@@ -424,7 +470,13 @@ mod tests {
     fn keep_waits_only_once_for_a_process_that_never_execs() {
         let f = Fake::new(vec![(forked(10, "python srv.py"), DiesOnTerm)]);
         let t = Instant::now();
-        let r = cleanup(&f, &["srv.py".into()], Duration::from_secs(1), NEVER);
+        let r = cleanup(
+            &f,
+            &["srv.py".into()],
+            &Choices::default(),
+            Duration::from_secs(1),
+            NEVER,
+        );
         assert!(t.elapsed() >= EXEC_WAIT && t.elapsed() < EXEC_WAIT * 2);
         assert_eq!(pids(&r.kept), [10]);
     }
@@ -433,7 +485,7 @@ mod tests {
     fn without_keep_a_pending_exec_is_not_waited_for() {
         let f = Fake::new(vec![(forked(10, "sh"), DiesOnTerm)]);
         let t = Instant::now();
-        let r = cleanup(&f, &[], Duration::from_secs(1), NEVER);
+        let r = cleanup(&f, &[], &Choices::default(), Duration::from_secs(1), NEVER);
         assert!(t.elapsed() < EXEC_WAIT);
         assert_eq!(pids(&r.killed), [10]);
     }
@@ -445,8 +497,57 @@ mod tests {
             proc(11, 10, "java GradleDaemon"),
             proc(12, 10, "node"),
         ];
-        let k = kept_ids(&all, &["GradleDaemon".into()]);
+        let k = kept_ids(&all, &["GradleDaemon".into()], &Choices::default());
         assert_eq!(k.len(), 1);
         assert!(k.contains(&all[1].id));
+    }
+
+    #[test]
+    fn chosen_processes_are_kept_and_the_rest_killed() {
+        let f = Fake::new(vec![
+            (proc(10, 1, "a"), DiesOnTerm),
+            (proc(11, 1, "b"), DiesOnTerm),
+        ]);
+        let choices = choose(&[10], &[11]);
+        let r = cleanup(&f, &[], &choices, Duration::from_secs(1), NEVER);
+        assert_eq!((pids(&r.kept), pids(&r.killed)), (vec![10], vec![11]));
+    }
+
+    #[test]
+    fn a_choice_to_kill_beats_a_pattern() {
+        let f = Fake::new(vec![
+            (proc(10, 1, "srv"), DiesOnTerm),
+            (proc(11, 10, "worker"), DiesOnTerm),
+        ]);
+        let choices = choose(&[], &[10, 11]);
+        let r = cleanup(&f, &["srv".into()], &choices, Duration::from_secs(1), NEVER);
+        assert_eq!(pids(&r.killed), [10, 11]);
+    }
+
+    #[test]
+    fn a_chosen_kill_is_not_spared_by_a_kept_parent() {
+        let f = Fake::new(vec![
+            (proc(10, 1, "a"), DiesOnTerm),
+            (proc(11, 10, "b"), DiesOnTerm),
+        ]);
+        let choices = choose(&[10], &[11]);
+        let r = cleanup(&f, &[], &choices, Duration::from_secs(1), NEVER);
+        assert_eq!((pids(&r.kept), pids(&r.killed)), (vec![10], vec![11]));
+    }
+
+    #[test]
+    fn a_process_nobody_chose_is_killed_unless_attached_or_matching() {
+        let f = Fake::new(vec![
+            (proc(10, 1, "a"), DiesOnTerm),
+            (proc(11, 10, "new"), DiesOnTerm),
+            (proc(12, 1, "srv"), DiesOnTerm),
+            (proc(13, 1, "late"), DiesOnTerm),
+        ]);
+        let choices = choose(&[10], &[]);
+        let r = cleanup(&f, &["srv".into()], &choices, Duration::from_secs(1), NEVER);
+        assert_eq!(
+            (pids(&r.kept), pids(&r.killed)),
+            (vec![10, 11, 12], vec![13])
+        );
     }
 }

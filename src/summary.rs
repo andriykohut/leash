@@ -12,10 +12,13 @@ const WIDTH: usize = 80;
 /// A heading and one indented line per process for the killed, kept and stuck
 /// groups, in that order, omitting any group that is empty. Processes are
 /// sorted by pid, and their command lines are shortened to fit one line each.
-pub fn lines(report: &Report) -> Vec<String> {
+/// The kept heading names `--keep`, unless the run was `interactive`, where the
+/// user's choice may be what spared them.
+pub fn lines(report: &Report, interactive: bool) -> Vec<String> {
+    let why_kept = if interactive { "" } else { " (--keep)" };
     [
         (&report.killed, "killed", "leftover ", ""),
-        (&report.kept, "kept", "", " (--keep)"),
+        (&report.kept, "kept", "", why_kept),
         (&report.stuck, "could not kill", "", ""),
     ]
     .into_iter()
@@ -108,13 +111,13 @@ mod tests {
 
     #[test]
     fn nothing_to_say() {
-        assert!(lines(&rep(&[], &[], &[])).is_empty());
+        assert!(lines(&rep(&[], &[], &[]), false).is_empty());
     }
 
     #[test]
     fn one_killed() {
         assert_eq!(
-            lines(&rep(&[(96836, "node server.js")], &[], &[])),
+            lines(&rep(&[(96836, "node server.js")], &[], &[]), false),
             [
                 "leash: killed 1 leftover process:",
                 "  96836  node server.js"
@@ -125,11 +128,14 @@ mod tests {
     #[test]
     fn several_killed_sorted_by_pid_and_aligned() {
         assert_eq!(
-            lines(&rep(
-                &[(10241, "sleep 2"), (987, "sleep 1"), (10240, "node a.js")],
-                &[],
-                &[]
-            )),
+            lines(
+                &rep(
+                    &[(10241, "sleep 2"), (987, "sleep 1"), (10240, "node a.js")],
+                    &[],
+                    &[]
+                ),
+                false
+            ),
             [
                 "leash: killed 3 leftover processes:",
                 "    987  sleep 1",
@@ -143,7 +149,7 @@ mod tests {
     fn lists_five_and_counts_the_rest() {
         let k: Vec<_> = (1..=8).map(|i| (i, "w")).collect();
         assert_eq!(
-            lines(&rep(&k, &[], &[])),
+            lines(&rep(&k, &[], &[]), false),
             [
                 "leash: killed 8 leftover processes:",
                 "  1  w",
@@ -159,11 +165,14 @@ mod tests {
     #[test]
     fn kept_and_stuck_groups() {
         assert_eq!(
-            lines(&rep(
-                &[],
-                &[(80000, "java Daemon")],
-                &[(7, "rootthing"), (8, "x")]
-            )),
+            lines(
+                &rep(
+                    &[],
+                    &[(80000, "java Daemon")],
+                    &[(7, "rootthing"), (8, "x")]
+                ),
+                false
+            ),
             [
                 "leash: kept 1 process (--keep):",
                 "  80000  java Daemon",
@@ -172,6 +181,12 @@ mod tests {
                 "  8  x"
             ]
         );
+    }
+
+    #[test]
+    fn interactive_heading_does_not_mention_keep() {
+        let report = rep(&[], &[(8, "x")], &[]);
+        assert_eq!(lines(&report, true)[0], "leash: kept 1 process:");
     }
 
     #[test]

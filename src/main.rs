@@ -9,6 +9,7 @@ mod track;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
+use cleanup::Choices;
 use cli::{Config, Parsed, USAGE, UsageError};
 use run::SpawnError;
 
@@ -54,12 +55,13 @@ fn supervise(config: Config) -> ExitCode {
     };
 
     let seen = run::interrupts();
-    let report = cleanup::cleanup(&*system, &config.keep, config.grace, &|| {
+    let choices = Choices::default();
+    let report = cleanup::cleanup(&*system, &config.keep, &choices, config.grace, &|| {
         run::interrupts() > seen
     });
     if !config.quiet {
         let mut stderr = io::stderr().lock();
-        for line in summary::lines(&report) {
+        for line in summary::lines(&report, false) {
             // A closed or broken stderr must not change how `leash` ends.
             let _ = writeln!(stderr, "{line}");
         }
