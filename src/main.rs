@@ -5,6 +5,7 @@ mod picker;
 mod proc;
 mod run;
 mod summary;
+mod terminal;
 mod track;
 
 use std::io::{self, Write};
@@ -55,14 +56,23 @@ fn supervise(config: Config) -> ExitCode {
         }
     };
 
+    let choices = if config.interactive {
+        let seen = run::interrupts();
+        picker::pick(&*system, &config.command, &end, &config.keep, &|| {
+            run::interrupts() > seen
+        })
+    } else {
+        Choices::default()
+    };
+    // Counted again, so that a signal that closed the picker does not also
+    // cut the grace period short.
     let seen = run::interrupts();
-    let choices = Choices::default();
     let report = cleanup::cleanup(&*system, &config.keep, &choices, config.grace, &|| {
         run::interrupts() > seen
     });
     if !config.quiet {
         let mut stderr = io::stderr().lock();
-        for line in summary::lines(&report, false) {
+        for line in summary::lines(&report, config.interactive) {
             // A closed or broken stderr must not change how `leash` ends.
             let _ = writeln!(stderr, "{line}");
         }

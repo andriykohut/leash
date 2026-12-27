@@ -3,13 +3,32 @@
 //! [`Picker`] holds the list and knows nothing about terminals: it is fed the
 //! current leftovers and the keys pressed, and draws itself as lines of text.
 //! Rows and marks follow the processes, which come and go while it is open.
+//! [`pick`] shows it to the user. What the screen shows is what happens,
+//! whichever way the picker is closed.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::cleanup::{Choices, kept_ids};
-use crate::proc::{ProcId, ProcInfo};
+use crate::proc::{ProcId, ProcInfo, System};
+use crate::run::CommandEnd;
 use crate::summary::shorten;
+use crate::terminal::Terminal;
+
+const NO_TERMINAL_WARNING: &str =
+    "leash: warning: no terminal to ask on; cleaning up without asking";
+
+/// How long leftovers that are about to exit on their own get to do so before
+/// the picker opens.
+const SETTLE: Duration = Duration::from_millis(250);
+
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Time between two looks at which processes are still running.
+const REFRESH: Duration = Duration::from_millis(500);
 
 const ESC: u8 = 0x1b;
 
@@ -43,6 +62,64 @@ pub enum Key {
     /// Keep everything, or kill everything if all is kept.
     All,
     Confirm,
+}
+
+/// Shows the user the leftovers of `command` and returns what to do with each.
+///
+/// Waits until the user confirms, no leftover is running any more,
+/// `interrupted` returns true, or the terminal is gone; in every case the marks
+/// count as they are. Leftovers that `patterns` spare start as kept. Returns no
+/// choices when nothing was left running, and also when there is no terminal to
+/// ask on, after a warning on stderr.
+pub fn pick(
+    sys: &dyn System,
+    command: &[OsString],
+    end: &CommandEnd,
+    patterns: &[String],
+    interrupted: &dyn Fn() -> bool,
+) -> Choices {
+    let opens = Instant::now() + SETTLE;
+    let mut all = sys.leftovers();
+    while !all.is_empty() && Instant::now() < opens {
+        thread::sleep(POLL_INTERVAL);
+        all = sys.leftovers();
+    }
+    if all.is_empty() {
+        return Choices::default();
+    }
+    let Some(mut terminal) = Terminal::open() else {
+        // A closed or broken stderr must not change how `leash` ends.
+        let _ = writeln!(io::stderr(), "{NO_TERMINAL_WARNING}");
+        return Choices::default();
+    };
+
+    let words: Vec<_> = command.iter().map(|word| word.to_string_lossy()).collect();
+    let mut picker = Picker::new(words.join(" "), ended(end), patterns);
+    picker.update(&all);
+    let mut updated = Instant::now();
+    while !picker.is_empty() && !interrupted() {
+        let (width, height) = terminal.size();
+        if terminal.draw(&picker.draw(width, height)).is_err() {
+            break;
+        }
+        let Ok(typed) = terminal.read() else { break };
+        if keys(&typed).into_iter().any(|key| picker.press(key)) {
+            break;
+        }
+        if updated.elapsed() >= REFRESH {
+            picker.update(&sys.leftovers());
+            updated = Instant::now();
+        }
+    }
+    picker.choices()
+}
+
+fn ended(end: &CommandEnd) -> String {
+    match end {
+        CommandEnd::Exited(0) => "ended".to_owned(),
+        CommandEnd::Exited(status) => format!("ended with status {status}"),
+        CommandEnd::Signaled(signal) => format!("was killed by signal {signal}"),
+    }
 }
 
 /// The keys in `bytes` as a terminal sends them. Bytes and escape sequences
@@ -119,6 +196,9 @@ impl Picker {
     /// gone. Rows keep their order, new ones follow by pid, and the cursor
     /// stays on its process, or near where it was if that is gone.
     pub fn update(&mut self, all: &[ProcInfo]) {
+        let mut all = all.to_vec();
+        all.sort_by_key(|p| p.id.pid);
+        let all = &all[..];
         let matching = kept_ids(all, &self.patterns, &Choices::default());
         let starts_row = |p: &ProcInfo| {
             all.iter()
@@ -127,7 +207,7 @@ impl Picker {
         };
         let place = |p: &ProcInfo| self.row_of(p.id).unwrap_or(usize::MAX);
         let mut first: Vec<&ProcInfo> = all.iter().filter(|p| starts_row(p)).collect();
-        first.sort_by_key(|p| (place(p), p.id.pid));
+        first.sort_by_key(|p| place(p));
 
         let rows: Vec<Row> = first
             .into_iter()
@@ -505,6 +585,13 @@ mod tests {
     }
 
     #[test]
+    fn says_how_the_command_ended() {
+        assert_eq!(ended(&CommandEnd::Exited(0)), "ended");
+        assert_eq!(ended(&CommandEnd::Exited(3)), "ended with status 3");
+        assert_eq!(ended(&CommandEnd::Signaled(9)), "was killed by signal 9");
+    }
+
+    #[test]
     fn keys_regular_and_vim() {
         assert_eq!(keys(b"kj a\r"), [Up, Down, Toggle, All, Confirm]);
         assert_eq!(
@@ -598,6 +685,18 @@ mod tests {
         let mut picker = picker(&[], &all);
         press(&mut picker, &[Toggle]);
         assert_eq!(chosen(&picker), (vec![10, 11, 12], vec![13]));
+    }
+
+    #[test]
+    fn processes_are_listed_by_pid_whatever_order_they_come_in() {
+        let all = [
+            p(13, 10, "d"),
+            p(20, 1, "e"),
+            p(12, 11, "c"),
+            p(11, 10, "b"),
+            p(10, 1, "a"),
+        ];
+        assert_eq!(order(&picker(&[], &all)), [10, 11, 12, 13, 20]);
     }
 
     #[test]
