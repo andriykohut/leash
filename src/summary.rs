@@ -42,7 +42,7 @@ fn list(procs: &[ProcInfo]) -> Vec<String> {
         .map_or(0, |widest| widest.id.pid.to_string().len());
     let mut entries: Vec<String> = shown
         .iter()
-        .map(|p| format!("  {:>pid_width$}  {}", p.id.pid, shorten(&p.cmdline)))
+        .map(|p| format!("  {:>pid_width$}  {}", p.id.pid, shorten(&p.cmdline, WIDTH)))
         .collect();
     if sorted.len() > SHOWN {
         entries.push(format!("  and {} more", sorted.len() - SHOWN));
@@ -50,10 +50,10 @@ fn list(procs: &[ProcInfo]) -> Vec<String> {
     entries
 }
 
-/// `cmdline` as one line of at most [`WIDTH`] characters. `…` stands for the
-/// directories of each absolute path and for whatever is cut off the end.
-/// Control characters become spaces.
-fn shorten(cmdline: &str) -> String {
+/// `cmdline` as one line of at most `width` characters, but at least one if it
+/// is cut. `…` stands for the directories of each absolute path and for
+/// whatever is cut off the end. Control characters become spaces.
+pub fn shorten(cmdline: &str, width: usize) -> String {
     // A process that rewrites its title can leave the rest of its argument
     // space behind as padding, so spaces at the ends carry nothing.
     let text = cmdline
@@ -63,10 +63,11 @@ fn shorten(cmdline: &str) -> String {
         .map(without_directories)
         .collect::<Vec<_>>()
         .join(" ");
-    if text.chars().count() <= WIDTH {
+    if text.chars().count() <= width {
         return text;
     }
-    text.chars().take(WIDTH - 1).chain(['…']).collect()
+    let kept = width.saturating_sub(1);
+    text.chars().take(kept).chain(['…']).collect()
 }
 
 /// `/a/b/c` as `…/c`, also for each path in a list such as `/a/b:/c/d`. A word
@@ -195,16 +196,19 @@ mod tests {
     #[test]
     fn absolute_paths_lose_their_directories() {
         assert_eq!(
-            shorten("/opt/bin/node /w/node_modules/vite/bin/vite.js --port 5199"),
+            shorten(
+                "/opt/bin/node /w/node_modules/vite/bin/vite.js --port 5199",
+                80
+            ),
             "…/node …/vite.js --port 5199"
         );
-        assert_eq!(shorten("ls / /x /a/b/"), "ls / /x …/b/");
+        assert_eq!(shorten("ls / /x /a/b/", 80), "ls / /x …/b/");
     }
 
     #[test]
     fn each_path_in_a_list_loses_its_directories() {
         assert_eq!(
-            shorten("java -cp /opt/a/app.jar:/opt/b/lib.jar:conf Main"),
+            shorten("java -cp /opt/a/app.jar:/opt/b/lib.jar:conf Main", 80),
             "java -cp …/app.jar:…/lib.jar:conf Main"
         );
     }
@@ -212,20 +216,20 @@ mod tests {
     #[test]
     fn other_words_with_slashes_stay() {
         let line = "node ./bin/a.js --config=/etc/a.json http://localhost:3000/x";
-        assert_eq!(shorten(line), line);
+        assert_eq!(shorten(line, 80), line);
     }
 
     #[test]
     fn long_lines_are_cut_by_character() {
         let fits = "é".repeat(80);
-        assert_eq!(shorten(&fits), fits);
-        assert_eq!(shorten(&"é".repeat(81)), format!("{}…", "é".repeat(79)));
+        assert_eq!(shorten(&fits, 80), fits);
+        assert_eq!(shorten(&"é".repeat(81), 80), format!("{}…", "é".repeat(79)));
     }
 
     #[test]
     fn control_characters_become_spaces() {
         assert_eq!(
-            shorten("sh -c a\n/usr/bin/b\t\u{1b}[31mc"),
+            shorten("sh -c a\n/usr/bin/b\t\u{1b}[31mc", 80),
             "sh -c a …/b  [31mc"
         );
     }
@@ -233,7 +237,7 @@ mod tests {
     #[test]
     fn padding_after_a_rewritten_title_is_dropped() {
         assert_eq!(
-            shorten(&format!("npm run dev{}", " ".repeat(200))),
+            shorten(&format!("npm run dev{}", " ".repeat(200)), 80),
             "npm run dev"
         );
     }

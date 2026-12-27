@@ -1,6 +1,7 @@
 mod cleanup;
 mod cli;
 mod exit;
+mod picker;
 mod proc;
 mod run;
 mod summary;
