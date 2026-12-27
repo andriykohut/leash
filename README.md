@@ -213,9 +213,11 @@ is still running when the command ends, and you choose:
   When none is left, the list closes.
 - `Ctrl-C` closes the list too. However it is closed, also by SIGTERM or by
   closing the terminal, what the screen shows is what happens: `keep` stays and
-  `kill` is killed.
-- If nothing is left running, `leash` does not ask. If something is, but there is
-  no terminal to ask on, as in CI or in the background, it prints
+  `kill` is killed. Until the cleanup is done, `Ctrl-C` goes to `leash` alone:
+  it skips the grace period and does not reach what you kept.
+- If nothing is left running, or `leash` got a SIGTERM or SIGHUP while the
+  command ran, `leash` does not ask. If something is left, but there is no
+  terminal to ask on, as in CI or in the background, it prints
   `leash: warning: no terminal to ask on; cleaning up without asking` and does
   what it does without `--interactive`.
 

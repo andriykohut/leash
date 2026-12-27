@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use crate::cleanup::{Choices, kept_ids};
 use crate::proc::{ProcId, ProcInfo, System};
-use crate::run::CommandEnd;
+use crate::run::{self, CommandEnd};
 use crate::summary::shorten;
 use crate::terminal::Terminal;
 
@@ -26,6 +26,10 @@ const NO_TERMINAL_WARNING: &str =
 const SETTLE: Duration = Duration::from_millis(250);
 
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// How long to wait for a key before drawing again, since leftovers may have
+/// written over the list.
+const KEY_WAIT: Duration = Duration::from_millis(100);
 
 /// Time between two looks at which processes are still running.
 const REFRESH: Duration = Duration::from_millis(500);
@@ -66,43 +70,52 @@ pub enum Key {
 
 /// Shows the user the leftovers of `command` and returns what to do with each.
 ///
-/// Waits until the user confirms, no leftover is running any more,
-/// `interrupted` returns true, or the terminal is gone; in every case the marks
-/// count as they are. Leftovers that `patterns` spare start as kept. Returns no
-/// choices when nothing was left running, and also when there is no terminal to
-/// ask on, after a warning on stderr.
+/// Waits until the user confirms, no leftover is running any more, a signal
+/// that [`run::interrupts`] counts arrives, or the terminal is gone; in every
+/// case the marks count as they are. Leftovers that `patterns` spare start as
+/// kept.
+///
+/// Also returns the terminal, off the picker's screen but still holding the
+/// keyboard, so that during the cleanup Ctrl-C does not reach kept processes.
+///
+/// Does not ask, and returns no choices and no terminal, when nothing was left
+/// running, when `leash` was told to stop, and, after a warning on stderr, when
+/// there is no terminal to ask on.
 pub fn pick(
     sys: &dyn System,
     command: &[OsString],
     end: &CommandEnd,
     patterns: &[String],
-    interrupted: &dyn Fn() -> bool,
-) -> Choices {
+) -> (Choices, Option<Terminal>) {
     let opens = Instant::now() + SETTLE;
     let mut all = sys.leftovers();
-    while !all.is_empty() && Instant::now() < opens {
+    while !all.is_empty() && !run::stop_requested() && Instant::now() < opens {
         thread::sleep(POLL_INTERVAL);
         all = sys.leftovers();
     }
-    if all.is_empty() {
-        return Choices::default();
+    if all.is_empty() || run::stop_requested() {
+        return (Choices::default(), None);
     }
     let Some(mut terminal) = Terminal::open() else {
         // A closed or broken stderr must not change how `leash` ends.
         let _ = writeln!(io::stderr(), "{NO_TERMINAL_WARNING}");
-        return Choices::default();
+        return (Choices::default(), None);
     };
+    // A Ctrl-C from before the list was on the screen says nothing about it.
+    let seen = run::interrupts();
 
     let words: Vec<_> = command.iter().map(|word| word.to_string_lossy()).collect();
     let mut picker = Picker::new(words.join(" "), ended(end), patterns);
     picker.update(&all);
     let mut updated = Instant::now();
-    while !picker.is_empty() && !interrupted() {
+    while !picker.is_empty() && !run::stop_requested() && run::interrupts() == seen {
         let (width, height) = terminal.size();
         if terminal.draw(&picker.draw(width, height)).is_err() {
             break;
         }
-        let Ok(typed) = terminal.read() else { break };
+        let Ok(typed) = terminal.read(KEY_WAIT) else {
+            break;
+        };
         if keys(&typed).into_iter().any(|key| picker.press(key)) {
             break;
         }
@@ -111,7 +124,8 @@ pub fn pick(
             updated = Instant::now();
         }
     }
-    picker.choices()
+    terminal.leave_screen();
+    (picker.choices(), Some(terminal))
 }
 
 fn ended(end: &CommandEnd) -> String {
@@ -169,7 +183,9 @@ pub struct Picker {
     command: String,
     ended: String,
     patterns: Vec<String>,
-    /// Whether each process seen so far is kept.
+    /// Whether a process is kept, for those where it is settled: a key decided
+    /// it, or a pattern spared the process or the one it was attached to. All
+    /// others are killed unless they come to match a pattern.
     marks: HashMap<ProcId, bool>,
     rows: Vec<Row>,
     /// Index into `rows` of the row that keys act on.
@@ -193,7 +209,8 @@ impl Picker {
     /// Replaces the listed processes with `all`.
     ///
     /// A process that was listed before keeps its mark, also when its parent is
-    /// gone. Rows keep their order, new ones follow by pid, and the cursor
+    /// gone, except that one no key was pressed for becomes kept when it comes
+    /// to match a pattern, as after an exec. Rows keep their order, new ones follow by pid, and the cursor
     /// stays on its process, or near where it was if that is gone.
     pub fn update(&mut self, all: &[ProcInfo]) {
         let mut all = all.to_vec();
@@ -234,12 +251,13 @@ impl Picker {
             .min(self.rows.len().saturating_sub(1));
 
         for row in &self.rows {
-            // Until it execs, a process shows its parent's command line, so it
-            // may yet match a pattern, or stop matching. Only one kept along
-            // with a settled parent is sure of its mark: some never exec.
-            let kept = row.keep && !row.procs[0].exec_pending;
-            let sure = row.procs.iter().filter(|p| kept || !p.exec_pending);
-            self.marks.extend(sure.map(|p| (p.id, row.keep)));
+            // Until it execs, a process shows its parent's command line, so
+            // that a pattern matches it may be about its parent.
+            let first = &row.procs[0];
+            if self.marks.contains_key(&first.id) || (row.keep && !first.exec_pending) {
+                let ids = row.procs.iter().map(|p| p.id);
+                self.marks.extend(ids.map(|id| (id, row.keep)));
+            }
         }
     }
 
@@ -261,23 +279,23 @@ impl Picker {
             Key::Up => self.cursor = self.cursor.saturating_sub(1),
             Key::Down => self.cursor = (self.cursor + 1).min(last),
             Key::Toggle => {
-                if let Some(row) = self.rows.get_mut(self.cursor) {
-                    row.keep = !row.keep;
+                if let Some(row) = self.rows.get(self.cursor) {
+                    self.mark(self.cursor, !row.keep);
                 }
             }
             Key::All => {
                 let keep = self.rows.iter().any(|row| !row.keep);
-                self.rows.iter_mut().for_each(|row| row.keep = keep);
+                (0..self.rows.len()).for_each(|index| self.mark(index, keep));
             }
             Key::Confirm => return true,
         }
-        if matches!(key, Key::Toggle | Key::All) {
-            for row in &self.rows {
-                self.marks
-                    .extend(row.procs.iter().map(|p| (p.id, row.keep)));
-            }
-        }
         false
+    }
+
+    fn mark(&mut self, index: usize, keep: bool) {
+        let row = &mut self.rows[index];
+        row.keep = keep;
+        self.marks.extend(row.procs.iter().map(|p| (p.id, keep)));
     }
 
     /// The marks, for every listed process.
@@ -774,6 +792,37 @@ mod tests {
         assert_eq!(chosen(&picker), (vec![], vec![10, 11]));
         picker.update(&[p(10, 1, "sh"), p(11, 10, "srv")]);
         assert_eq!(chosen(&picker), (vec![11], vec![10]));
+    }
+
+    #[test]
+    fn a_new_worker_shares_what_a_key_decided_for_its_parent() {
+        // A shell function in the background is forked and never execs.
+        let mut parent = p(10, 1, "sh dev.sh");
+        parent.exec_pending = true;
+        for (patterns, decided) in [(&[][..], true), (&["dev.sh"][..], false)] {
+            let mut picker = picker(patterns, &[parent.clone()]);
+            press(&mut picker, &[Toggle]);
+            let mut worker = p(11, 10, "sh dev.sh");
+            worker.exec_pending = true;
+            picker.update(&[parent.clone(), worker.clone()]);
+            worker.ppid = 1;
+            picker.update(&[worker]);
+            let (keep, kill) = chosen(&picker);
+            assert_eq!(
+                (keep.len(), kill.len()),
+                if decided { (1, 0) } else { (0, 1) }
+            );
+        }
+    }
+
+    #[test]
+    fn an_untouched_process_that_execs_into_a_match_is_kept() {
+        let mut picker = picker(&["sleep 299"], &[p(10, 1, "sh wait.sh"), p(11, 1, "b")]);
+        assert_eq!(chosen(&picker), (vec![], vec![10, 11]));
+        // A key on one row decides nothing about the others.
+        press(&mut picker, &[Down, Toggle]);
+        picker.update(&[p(10, 1, "sleep 299"), p(11, 1, "b")]);
+        assert_eq!(chosen(&picker), (vec![10, 11], vec![]));
     }
 
     #[test]

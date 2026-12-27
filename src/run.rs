@@ -104,6 +104,11 @@ pub fn interrupts() -> usize {
     INTERRUPTS.load(SeqCst)
 }
 
+/// Whether SIGTERM or SIGHUP has arrived, so that `leash` was told to stop.
+pub fn stop_requested() -> bool {
+    GRACE_STARTED.load(SeqCst) || PENDING_STOP.load(SeqCst) != 0
+}
+
 /// Runs `command` and waits for it to end. `started` gets the command's pid as
 /// soon as it has started, before `run` waits.
 ///

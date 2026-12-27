@@ -244,6 +244,125 @@ fn the_list_follows_the_processes() {
 }
 
 #[test]
+fn a_leftover_that_resets_the_terminal_changes_nothing() {
+    let dir = scratch("interactive-reset");
+    let (kept, reset) = (dir.join("p.pid"), dir.join("reset.pid"));
+    // As a program does that restores on exit the settings it started with.
+    let command = format!(
+        "{ORPHANER} leave {}; saved=$(stty -g < /dev/tty); \
+         (sleep 1; stty \"$saved\" < /dev/tty; echo 1 > {}; exec sleep 60) & exit 3",
+        kept.display(),
+        reset.display()
+    );
+    let mut tty = Tty::leash(&["--interactive", "/bin/sh", "-c", &command]);
+    tty.wait_for("confirm");
+    let pid = read_pid(&kept);
+    read_pid(&reset);
+    thread::sleep(Duration::from_millis(300));
+    tty.send(b" ");
+    tty.wait_for("1 keep");
+    tty.send(b"\x03");
+    tty.wait_for("status=3");
+    let alive = alive(pid);
+    kill_now(pid);
+    assert!(alive, "Ctrl-C reached a process shown as keep");
+}
+
+#[test]
+fn ctrl_c_during_the_grace_period_spares_what_was_kept() {
+    let dir = scratch("interactive-hurry");
+    let (kept, stubborn) = (dir.join("a.pid"), dir.join("b.pid"));
+    let command = format!(
+        "{ORPHANER} leave {}; {ORPHANER} leave {} ignore-term; exit 3",
+        kept.display(),
+        stubborn.display()
+    );
+    let mut tty = Tty::leash(&["--interactive", "--grace", "8", "/bin/sh", "-c", &command]);
+    tty.wait_for("confirm");
+    let (kept, stubborn) = (read_pid(&kept), read_pid(&stubborn));
+    tty.send(if kept < stubborn { b" \r" } else { b"j \r" });
+    tty.wait_for(CLOSED);
+    thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    tty.send(b"\x03");
+    tty.wait_for("status=3");
+    let left = (alive(kept), alive(stubborn));
+    kill_now(kept);
+    assert_eq!(left, (true, false));
+    assert!(start.elapsed() < Duration::from_secs(4), "it did not hurry");
+}
+
+#[test]
+fn ctrl_c_before_the_list_opens_does_not_confirm() {
+    let run = TwoLeft::new("early-ctrl-c");
+    let done = run.dir.join("done.pid");
+    let command = run.command(&format!("echo 1 > {};", done.display()));
+    let command = format!("trap '' INT; {command}");
+    let mut tty = Tty::script(
+        r#"trap : INT; "$@"; echo "status=$?"; read -r _"#,
+        &["--interactive", "/bin/sh", "-c", &command],
+    );
+    read_pid(&done);
+    thread::sleep(Duration::from_millis(30));
+    tty.send(b"\x03");
+    tty.wait_for("confirm");
+    run.expect(true, true);
+    tty.send(b"\r");
+    tty.wait_for("status=3");
+}
+
+#[test]
+fn a_leash_told_to_stop_does_not_ask() {
+    let run = TwoLeft::new("stop");
+    let command = run.command("exec sleep 30;");
+    let mut tty = Tty::leash(&["--interactive", "/bin/sh", "-c", &command]);
+    run.pids();
+    thread::sleep(Duration::from_millis(100));
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe { libc::kill(run.leash_pid(), libc::SIGTERM) };
+    let output = tty.wait_for("status=143");
+    run.expect(false, false);
+    assert!(!output.contains(OPENED), "{output:?}");
+}
+
+#[test]
+fn a_stalled_terminal_does_not_hold_up_the_cleanup() {
+    let run = TwoLeft::new("stalled");
+    let mut tty = run.open(&[]);
+    // Nobody reads the terminal, so what the picker draws fills it up.
+    thread::sleep(Duration::from_secs(2));
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe { libc::kill(run.leash_pid(), libc::SIGTERM) };
+    run.expect_both_gone();
+    tty.wait_for("status=3");
+}
+
+#[test]
+fn helpers_that_exit_right_away_do_not_open_the_list() {
+    let mut tty = Tty::leash(&["--interactive", "/bin/sh", "-c", "sleep 0.1 & exit 3"]);
+    let output = tty.wait_for("status=3");
+    assert!(!output.contains(OPENED), "{output:?}");
+}
+
+#[test]
+fn closing_the_list_by_a_signal_leaves_the_grace_period() {
+    let dir = scratch("interactive-grace");
+    let (leash_pid, clean) = (dir.join("leash.pid"), dir.join("clean.pid"));
+    let command = format!(
+        "echo $PPID > {}; (trap 'sleep 0.5; echo 1 > {}; exit' TERM; \
+         while :; do sleep 0.1; done) & exit 3",
+        leash_pid.display(),
+        clean.display()
+    );
+    let mut tty = Tty::leash(&["--interactive", "/bin/sh", "-c", &command]);
+    tty.wait_for("confirm");
+    // SAFETY: kill has no memory-safety preconditions.
+    unsafe { libc::kill(read_pid(&leash_pid), libc::SIGTERM) };
+    tty.wait_for("status=3");
+    assert!(clean.exists(), "the leftover had no time to shut down");
+}
+
+#[test]
 fn nothing_left_means_no_picker() {
     let mut tty = Tty::leash(&["--interactive", "true"]);
     let output = tty.wait_for("status=0");
