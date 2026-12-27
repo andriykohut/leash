@@ -322,6 +322,7 @@ mod tests {
             ppid,
             cmdline: cmdline.to_string(),
             exec_pending: false,
+            age: Duration::ZERO,
         }
     }
 

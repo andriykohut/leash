@@ -86,6 +86,8 @@ fn without_directories(word: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::proc::{ProcId, ProcInfo};
 
@@ -97,6 +99,7 @@ mod tests {
                 ppid: 1,
                 cmdline: cmdline.to_string(),
                 exec_pending: false,
+                age: Duration::ZERO,
             })
             .collect()
     }

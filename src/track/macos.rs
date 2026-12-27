@@ -31,6 +31,7 @@ use std::mem::{size_of, transmute, zeroed};
 use std::os::unix::ffi::OsStrExt;
 use std::process;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use libc::{c_char, c_int, c_short, c_void, posix_spawnattr_t};
 
@@ -331,6 +332,10 @@ pub(crate) fn info(pid: i32) -> Option<ProcInfo> {
         ppid: bsd.pbi_ppid as i32,
         cmdline,
         exec_pending,
+        age: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .saturating_sub(Duration::from_micros(start_token(&bsd))),
     })
 }
 
@@ -517,6 +522,15 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(info(c.id() as i32).unwrap().cmdline, " 30");
+    }
+
+    #[test]
+    fn age_is_the_time_since_the_start() {
+        std::thread::sleep(Duration::from_millis(20));
+        let c = sleeper();
+        let (child, parent) = (info(c.id() as i32).unwrap(), info(me()).unwrap());
+        assert!(child.age < Duration::from_secs(5), "{:?}", child.age);
+        assert!(parent.age > child.age && parent.age < Duration::from_secs(600));
     }
 
     #[test]

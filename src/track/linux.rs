@@ -23,6 +23,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::process;
 use std::ptr;
+use std::time::Duration;
 
 use super::procfs::{self, Stat};
 use super::{NO_TRACKING_WARNING, NoTracking, send_checked};
@@ -176,12 +177,51 @@ fn describe(stat: Stat) -> ProcInfo {
         // which is blank in between.
         exec_pending: stat.flags & libc::PF_FORKNOEXEC as u32 != 0 || blank,
         cmdline: if blank { stat.comm } else { text },
+        age: procfs::age(stat.starttime, ticks_per_second(), since_boot()),
     }
+}
+
+/// The unit of the `starttime` field of `/proc/<pid>/stat`.
+fn ticks_per_second() -> u64 {
+    // SAFETY: sysconf takes no pointers.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks).expect("Linux always has a clock tick rate")
+}
+
+/// The time since boot, including time spent suspended, as `starttime` counts it.
+fn since_boot() -> Duration {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is writable for the duration of the call.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut now) };
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 fn id_of(stat: &Stat) -> ProcId {
     ProcId {
         pid: stat.pid,
         start: stat.starttime,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+    use std::thread;
+
+    use super::*;
+
+    #[test]
+    fn age_is_the_time_since_the_start() {
+        thread::sleep(Duration::from_millis(20));
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let age_of = |pid: u32| describe(stat(pid as i32).unwrap()).age;
+        let (young, old) = (age_of(child.id()), age_of(process::id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(young < Duration::from_secs(5), "{young:?}");
+        assert!(old > young && old < Duration::from_secs(600), "{old:?}");
     }
 }
